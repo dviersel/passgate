@@ -672,6 +672,24 @@ async fn inv12_unlock_does_not_serve_when_the_audit_buffer_is_full() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn inv12_records_lost_by_a_failed_write_are_counted() {
+    let (h, key) = unlocked().await;
+    for _ in 0..3 {
+        assert_covered(&h, &key, "buffered").await;
+    }
+    // A directory in its place makes the log unwritable.
+    let (log, aside) = (h.state_dir().join("audit.log"), h.state_dir().join("aside"));
+    std::fs::rename(&log, &aside).unwrap();
+    std::fs::create_dir(&log).unwrap();
+    assert_eq!(value(&approved(&h, get("pass://Test/Github/username")).await), "octocat");
+    std::fs::remove_dir(&log).unwrap();
+    std::fs::rename(&aside, &log).unwrap();
+    // Three signatures and the record of the approval.
+    let lines = audit(&h).await;
+    assert!(lines.iter().any(|l| l.contains(r#"{"EventsDropped":{"count":4}}"#)), "{lines:?}");
+}
+
 #[cfg(feature = "insecure-dev")]
 #[tokio::test(flavor = "multi_thread")]
 async fn inv11_panicking_approval_denies_everyone_and_blocks_nobody() {

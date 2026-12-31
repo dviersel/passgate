@@ -28,7 +28,8 @@ pub enum AuditOutcome {
         /// What was tampered with.
         what: String,
     },
-    /// Events were dropped because the locked-state buffer was full.
+    /// Events were dropped: the locked-state buffer was full, or writing them
+    /// failed (some of them may be in the log then).
     EventsDropped {
         /// How many.
         count: u64,

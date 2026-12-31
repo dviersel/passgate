@@ -84,7 +84,7 @@ pub(crate) struct State {
     pub policy: Option<Policy>,
     /// Audit events waiting for the key.
     pub pending_audit: Vec<passgate_domain::AuditEvent>,
-    /// Buffered events dropped because the buffer was full.
+    /// Events that were not written: the buffer was full, or writing failed.
     pub audit_dropped: u64,
     /// SSH unlocks and the keys they keep in memory.
     pub ssh: SshState,

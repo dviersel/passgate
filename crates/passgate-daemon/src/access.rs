@@ -67,6 +67,7 @@ impl Daemon {
         }
         let mut events = std::mem::take(&mut st.pending_audit);
         let dropped = std::mem::take(&mut st.audit_dropped);
+        let at_risk = dropped + events.len() as u64;
         if dropped > 0 {
             let at = events.first().map_or(self.c.clock.wall(), |e| e.at);
             events.insert(
@@ -83,7 +84,11 @@ impl Daemon {
         let written = self.c.key_cell.with(|k| self.audit.append(k, &events));
         match written {
             Some(Ok(())) => {}
-            Some(Err(e)) => warn!("audit write failed: {e}"),
+            Some(Err(e)) => {
+                // Not kept for another try: some may be in the log already.
+                warn!("audit write failed: {e}");
+                st.audit_dropped = at_risk;
+            }
             None => {
                 if let Some(AuditEvent { outcome: AuditOutcome::EventsDropped { count }, .. }) = events.first() {
                     st.audit_dropped = *count;
