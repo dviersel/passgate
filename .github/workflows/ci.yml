@@ -87,3 +87,5 @@ jobs:
         run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu decode_frame -- -max_total_time=60
       - name: parse_ref (60 s)
         run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu parse_ref -- -max_total_time=60
+      - name: ssh_agent (60 s)
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu ssh_agent -- -max_total_time=60

@@ -3676,6 +3676,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "passgate-ssh"
+version = "0.4.0"
+dependencies = [
+ "rand 0.8.8",
+ "signature 3.0.0",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "passgate-testkit"
 version = "0.4.0"
 dependencies = [
