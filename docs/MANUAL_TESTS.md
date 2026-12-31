@@ -160,11 +160,12 @@ Ten SSH prompts that are cancelled, timed out or abandoned within 5 minutes bloc
 ### Upgrade and install
 
 **F1 [must] The upgrade keeps the login and the policy**
-1. Before installing, with the old version logged in: run `pgate policy show` and note the output.
+1. Before installing, with the old version logged in: `pgate policy set grant-ttl 45` (a value that is not the default), then `pgate policy show` and note the output.
 2. `packaging/macos/build-app.sh && packaging/macos/sign.sh && packaging/macos/install-dev.sh`
-3. `pgate status`, `pgate policy show`, `pgate get pass://PassgateTest/Sample/password`, `pgate audit tail -n 5`
+3. `pgate status`, `pgate get pass://PassgateTest/Sample/password`, then `pgate policy show` (before the first unlock it is not verified), `pgate audit tail -n 5`
+4. `pgate policy set grant-ttl 60`, or your own value.
 
-Expected: still logged in; the same settings as before, plus `ssh-unlock           28800 s`; one Touch ID dialog for `get` (and one for `audit tail`); no `WARNING` and no record of a tampered or rolled-back policy.
+Expected: still logged in; the same settings as before, with `grant-ttl` 45, plus `ssh-unlock           28800 s`; one Touch ID dialog for `get` (and one for `audit tail`); no `WARNING` and no record of a tampered or rolled-back policy.
 
 - [ ] Result:
 
@@ -201,7 +202,7 @@ Expected: the app shows an SSH key item with a public and a private key, and sav
 - [ ] Result:
 
 **F5 [must] Import a key exported from 1Password**
-1. In 1Password, export the private key of a test SSH key as an OpenSSH file (with a passphrase if offered), into a folder that is not synced.
+1. In 1Password, export the private key of a test SSH key (Ed25519 or ECDSA; RSA is refused) as an OpenSSH file (with a passphrase if offered), into a folder that is not synced.
 2. `pgate ssh import --vault PassgateTest --title from-1password < path/to/exported-key > /tmp/from-1password.pub`
 
    Expected: if the file has a passphrase, `Passphrase of the key: ` first. Then the dialog `import SSH key "from-1password" (PassgateTest)`, a `SHA256:…` line and `It will be offered to ssh and git`. The fingerprint equals the one 1Password shows for the key.
@@ -309,7 +310,7 @@ Expected: one dialog with `In this tab for up to 8 h`, its chain ending in `logi
 
 ### What ends an unlock
 
-For F15 to F18: first run `git fetch` in one tab until it needs no dialog, then do the step, then `git fetch` in the same tab. Expected every time: **a new dialog**.
+For F15 to F19: first run `git fetch` in one tab until it needs no dialog, then do the step, then `git fetch` in the same tab. Expected every time: **a new dialog**.
 
 **F15 [must] `pgate ssh lock` and a policy change**
 1. `pgate ssh lock`. Expected: `SSH keys locked.`, no Touch ID. Then `git fetch`.
@@ -323,7 +324,11 @@ For F15 to F18: first run `git fetch` in one tab until it needs no dialog, then 
 - [ ] Result:
 
 **F17 [must] Lid closed**
-1. Close the lid for 1 minute, open it and unlock.
+Closing the lid normally locks the screen too, which F16 covers already. To test sleep on its own, delay the lock first.
+
+1. In System Settings, Lock Screen, set "Require password after screen saver begins or display is turned off" to 5 minutes.
+2. Close the lid for 1 minute and open it. It should ask for no password.
+3. After the test, set the delay back.
 
 - [ ] Result:
 
@@ -332,11 +337,19 @@ For F15 to F18: first run `git fetch` in one tab until it needs no dialog, then 
 
 - [ ] Result:
 
-**F19 [must] Logout**
-1. `pgate logout`, then `pgate login`.
-2. `pgate ssh list`. Expected: no keys, because logout clears the list.
-3. `pgate ssh add pass://PassgateTest/passgate-test`. Expected dialog: `offer SSH key "passgate-test" (PassgateTest) to ssh and git`.
-4. `git fetch` in the same tab. Expected: a new dialog.
+**F19 [must] A daemon restart**
+1. `launchctl kickstart -k gui/$(id -u)/nl.applab.passgate`
+2. `git fetch`. Expected: a new dialog.
+3. `pgate ssh list`. Expected: `PassgateTest/passgate-test` is still listed.
+
+- [ ] Result:
+
+**F20 [must] Logout**
+1. In one tab run `git fetch` twice. Expected: the second needs no dialog.
+2. In the same tab: `pgate logout`, then `pgate login`.
+3. `pgate ssh list`. Expected: no keys, because logout clears the list.
+4. `pgate ssh add pass://PassgateTest/passgate-test`. Expected dialog: `offer SSH key "passgate-test" (PassgateTest) to ssh and git`.
+5. `git fetch` in the same tab. Expected: a new dialog.
 
 - [ ] Result:
 
@@ -344,12 +357,24 @@ For F15 to F18: first run `git fetch` in one tab until it needs no dialog, then 
 
 Do this last: it logs out and removes Passgate.
 
-**F20 [must] Uninstall removes only Passgate's link**
+**F21 [must] Uninstall removes only Passgate's link**
 1. `sudo rm /usr/local/bin/pgate-ssh-sign && sudo touch /usr/local/bin/pgate-ssh-sign`, then `packaging/macos/install-dev.sh`.
 
    Expected: `ERROR: /usr/local/bin/pgate-ssh-sign exists and is not Passgate's link to pgate. Move it away and rerun.`
 2. `packaging/macos/uninstall.sh`. Expected: Passgate is removed, but the empty file `/usr/local/bin/pgate-ssh-sign` stays.
 3. `sudo rm /usr/local/bin/pgate-ssh-sign`, run `packaging/macos/install-dev.sh`, then `packaging/macos/uninstall.sh` again. Expected: the link is gone too.
 4. Reinstall and `pgate login`. Remove the test items (`pgate item delete pass://PassgateTest/<title>`), the test keys on GitHub and the `~/.ssh/config` test block, and `pgate ssh add` your own keys.
+
+- [ ] Result:
+
+### Homebrew
+
+The cask installs a published release, so this can only run once the release exists and the tap is updated. Run it then, before announcing the release.
+
+**F22 The Homebrew cask's link**
+1. `brew install --cask dviersel/tap/passgate`, then `ls -l /usr/local/bin/pgate-ssh-sign`. Expected: `pgate-ssh-sign -> pgate`, owned by `root`.
+2. `pgate logout` if logged in, then `brew uninstall --cask passgate`. Expected: the link is gone.
+3. `sudo touch /usr/local/bin/pgate-ssh-sign`, then install again. Expected: it fails with `/usr/local/bin/pgate-ssh-sign exists and is not Passgate's link to pgate; move it away and reinstall`, and the file is unchanged.
+4. `sudo rm /usr/local/bin/pgate-ssh-sign`, then install again.
 
 - [ ] Result:

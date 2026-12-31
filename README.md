@@ -112,46 +112,79 @@ It refuses before the prompt when there is no terminal (an agent cannot run it),
 
 Passgate can hold your SSH keys. The private keys live in Proton Pass and are never stored unencrypted on disk, and `ssh` and `git` use them through its agent.
 
-#### Create or import a key
+#### Create a key, or use one from Proton Pass
 
 ```sh
-pgate ssh create --vault Work --title github > ~/.ssh/github.pub   # Touch ID; a new Ed25519 key
-pgate ssh add "pass://Work/My server key"                          # Touch ID; a key already in Proton Pass
-pgate ssh list                                                     # Touch ID
-pgate ssh remove "pass://Work/github"                              # Touch ID; stops offering it, keeps the item
+pgate ssh create --vault Work --title passgate-github > ~/.ssh/passgate-github.pub   # Touch ID; a new Ed25519 key
+pgate ssh add "pass://Work/My server key"                                            # Touch ID; a key already in Proton Pass
+pgate ssh list                                                                       # Touch ID
+pgate ssh remove "pass://Work/passgate-github"                                       # Touch ID; stops offering it, keeps the item
 ```
 
-`create`, `add` and `import` print the public key and tell you how to set up `ssh` and `git`. Add the public key to the server or to GitHub. `>` overwrites a file, so pick a new name.
+`create`, `add` and `import` print the public key and tell you how to set up `ssh` and `git`. Add the public key to the server or to GitHub. `>` overwrites a file, even when the command then fails, so use a new file name.
 
 Deleting an offered key with `pgate item delete` also stops offering it, and `pgate logout` clears the whole list.
 
-To move a key from 1Password:
-
-1. Export the private key as an OpenSSH private key file, with a passphrase if you can. Save it in a folder that is not synced to a cloud.
-2. Import it. `pgate` asks for the passphrase. Proton Pass stores the key without it, encrypted like every item.
-   ```sh
-   pgate ssh import --vault Work --title github < path/to/exported-key > ~/.ssh/github.pub
-   ```
-3. Check that the key works (below), then delete the exported file with `rm path/to/exported-key`. Do not move it to the Trash. Backups and snapshots may still hold a copy, which is why the passphrase helps.
-
-A key never goes on the command line and is never typed: `import` only reads it from a file or a pipe. A file in an older PEM format must be converted first; work on a copy with `ssh-keygen -p -f <file>`.
-
 #### Move one host at a time
 
-Add a block to `~/.ssh/config`, **above** any `Host *` block, because `ssh` uses the first value it finds:
+Add a block to `~/.ssh/config`, **above** any `Host *` block and any `Host github.com` block you already have, because `ssh` uses the first value it finds. Comment the old `github.com` block out, so that you can go back to it:
 
 ```
 Host github.com
   IdentityAgent "~/Library/Application Support/Passgate/agent.sock"
-  IdentityFile ~/.ssh/github.pub
+  IdentityFile ~/.ssh/passgate-github.pub
   IdentitiesOnly yes
 ```
 
-Hosts without such a block keep using your old agent. To go back, remove the block.
+Then check that Passgate answers, and not your old agent:
+
+```sh
+ssh -G github.com | grep -i identityagent   # must name .../Application Support/Passgate/agent.sock
+pgate ssh lock                              # so that the next command has to ask
+ssh -T git@github.com                       # must show Passgate's Touch ID dialog, then greet you
+```
+
+No Passgate dialog means Passgate did not serve the key. Hosts without such a block keep using your old agent. To go back, remove the block.
+
+#### Move a key from 1Password
+
+1. Export the private key as an OpenSSH private key file, with a passphrase if you can. Save it in a folder that is not synced to a cloud.
+2. Import it. `pgate` asks for the passphrase. Proton Pass stores the key without it, encrypted like every item.
+   ```sh
+   pgate ssh import --vault Work --title passgate-github < path/to/exported-key > ~/.ssh/passgate-github.pub
+   ```
+3. Add the config block above and run the check.
+4. Only when the check shows Passgate's dialog and GitHub greets you, delete the exported file with `rm path/to/exported-key`. Keep the key in 1Password until you are sure you no longer need it there.
+
+`rm` does not promise to wipe the data from an SSD, and backups and snapshots may hold a copy. So prefer not to write the key to a file at all: if you can copy the private key in OpenSSH format, pipe it from the clipboard and then clear the clipboard:
+
+```sh
+pbpaste | pgate ssh import --vault Work --title passgate-github > ~/.ssh/passgate-github.pub
+pbcopy < /dev/null
+```
+
+A clipboard manager or Universal Clipboard may keep its own copy, so turn those off first.
+
+A key never goes on the command line and is never typed: `import` only reads it from a file or a pipe.
+
+#### A key in an older PEM format
+
+`import` takes the OpenSSH format only, and many old PEM files hold RSA keys, which are refused either way. To convert a key file, work on a copy and give it a passphrase when `ssh-keygen` asks for a new one. An empty one leaves the key unencrypted on disk.
+
+```sh
+cp path/to/old-key path/to/copy
+ssh-keygen -p -f path/to/copy                                                        # rewrites the copy in OpenSSH format
+pgate ssh import --vault Work --title passgate-server < path/to/copy > ~/.ssh/passgate-server.pub
+rm path/to/copy
+```
+
+Once the key works through Passgate, delete the original file too, unless you still need it. The same limit applies: `rm` does not guarantee that the data is gone.
 
 #### When you need Touch ID again
 
-One Touch ID unlocks **one key for one terminal tab**, or for one app such as an IDE, for up to 8 hours. A new tab asks again. An AI agent in a tab of its own asks too.
+One Touch ID unlocks **one key for one terminal tab**, or for one app such as an IDE, for up to 8 hours. A new tab asks again. An AI agent in a tab of its own asks too. A program with no terminal tab and no signed app behind it, such as a cron or launchd job, asks every time.
+
+Prompts you do not approve add up: three cancelled in one tab within a minute block that tab for a minute, and ten cancelled, timed out or abandoned within 5 minutes block all new SSH prompts for 5 minutes.
 
 The unlock ends when the time is up, the screen locks, you switch macOS users, the Mac sleeps, the tab or app closes, you run `pgate ssh lock`, you log out, you change any policy setting, you remove the key, or the daemon restarts. `pgate ssh lock` needs no Touch ID.
 
@@ -167,7 +200,7 @@ Anything that runs in an unlocked tab can use that key. Read [docs/THREAT_MODEL.
 ```sh
 git config --global gpg.format ssh
 git config --global gpg.ssh.program pgate-ssh-sign
-git config --global user.signingkey ~/.ssh/github.pub
+git config --global user.signingkey ~/.ssh/passgate-github.pub
 git config --global commit.gpgsign true              # optional: sign every commit
 ```
 
@@ -249,7 +282,7 @@ Protected against: any process running as you, including AI coding agents with f
 
 ## Status
 
-Early release (0.1). macOS on Apple silicon only. A Linux backend is possible: see `docs/BACKENDS.md`. The manual hardware tests that are still open are listed in `docs/MANUAL_TESTS.md`.
+Early release (0.4). macOS on Apple silicon only. A Linux backend is possible: see `docs/BACKENDS.md`. The manual hardware tests that are still open are listed in `docs/MANUAL_TESTS.md`.
 
 ## Documentation
 
