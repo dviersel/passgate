@@ -155,7 +155,7 @@ Never paste a private key, passphrase or other secret into a chat, issue, pull r
 
 **You need:** the `PassgateTest` vault with the item `Sample`; a GitHub test repository cloned over SSH (`git@github.com:…`); your usual terminal (Warp), Terminal.app, IntelliJ IDEA, Claude Code and the Proton Pass app. Keep 1Password installed until this section passes.
 
-Ten SSH prompts that are cancelled, timed out or abandoned within 5 minutes block new ones for 5 minutes, and three cancels in one tab block that tab for a minute. If you hit that, wait.
+Ten SSH prompts that are cancelled, timed out or abandoned within 5 minutes block new ones for 5 minutes, and three that are cancelled or time out in one tab within a minute block that tab for a minute. If you hit that, wait.
 
 ### Upgrade and install
 
@@ -353,6 +353,25 @@ Closing the lid normally locks the screen too, which F16 covers already. To test
 
 - [ ] Result:
 
+### Changes in the Proton Pass app
+
+**F20b Rename an offered key**
+1. In the Proton Pass app, rename the item `passgate-test` to `passgate-renamed` and wait until the app has synced.
+2. `git fetch` in a new tab and touch. Expected: a dialog with the old name `passgate-test`; then `git fetch` fails.
+3. `git fetch` again. Expected: a dialog with `"passgate-renamed" (PassgateTest)`, and it succeeds.
+
+- [ ] Result:
+
+**F20c Trash an offered key**
+1. In the Proton Pass app, move `passgate-renamed` to the trash and wait until the app has synced.
+2. In the tab of F20b: `git fetch`. Expected: no dialog and it succeeds, because the unlock goes on.
+3. `pgate ssh lock`, then `git fetch` and touch. Expected: a dialog; then `git fetch` fails.
+4. `git fetch` again. Expected: no dialog; it fails.
+5. `pgate ssh list`. Expected: `PassgateTest/passgate-renamed` is not listed.
+6. Restore the item in the app and name it `passgate-test` again. Then `pgate ssh add pass://PassgateTest/passgate-test` and `git fetch`. Expected: a dialog, and it succeeds.
+
+- [ ] Result:
+
 ### Uninstall
 
 Do this last: it logs out and removes Passgate.
@@ -372,9 +391,10 @@ Do this last: it logs out and removes Passgate.
 The cask installs a published release, so this can only run once the release exists and the tap is updated. Run it then, before announcing the release.
 
 **F22 The Homebrew cask's link**
-1. `brew install --cask dviersel/tap/passgate`, then `ls -l /usr/local/bin/pgate-ssh-sign`. Expected: `pgate-ssh-sign -> pgate`, owned by `root`.
-2. `pgate logout` if logged in, then `brew uninstall --cask passgate`. Expected: the link is gone.
-3. `sudo touch /usr/local/bin/pgate-ssh-sign`, then install again. Expected: it fails with `/usr/local/bin/pgate-ssh-sign exists and is not Passgate's link to pgate; move it away and reinstall`, and the file is unchanged.
-4. `sudo rm /usr/local/bin/pgate-ssh-sign`, then install again.
+1. If Passgate was installed with a script, run `packaging/macos/uninstall.sh` first.
+2. `brew install --cask dviersel/tap/passgate`, then `ls -l /usr/local/bin/pgate-ssh-sign`. Expected: `pgate-ssh-sign -> pgate`, owned by `root`.
+3. `pgate logout` if logged in, then `brew uninstall --cask passgate`. Expected: the link is gone.
+4. `sudo touch /usr/local/bin/pgate-ssh-sign`, then install again. Expected: it fails with `/usr/local/bin/pgate-ssh-sign exists and is not Passgate's link to pgate; move it away and reinstall`, and the file is unchanged.
+5. `sudo rm /usr/local/bin/pgate-ssh-sign`, then install again.
 
 - [ ] Result:

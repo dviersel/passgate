@@ -31,7 +31,7 @@ See HANDOVER.md section 6 for the original design. Summary of what is built:
 2. Listing returns the offered public keys without approval. The list is a keychain item of the daemon, readable while locked.
 3. A sign request must be SSH user authentication or an `SSHSIG`, on a connection that is not forwarded.
 4. A live unlock for that key and tab signs at once. Otherwise: Touch ID, read the item from Proton Pass, check that it is the key the prompt named, sign, and keep the private key in memory for the unlock.
-5. A check once a second ends unlocks on screen lock, user switch, sleep, expiry or a closed tab.
+5. A check once a second ends unlocks on screen lock, user switch, sleep, expiry, a closed tab or a replaced agent socket.
 
 ## Files in the state directory (`~/Library/Application Support/Passgate`, 0700)
 `pgated.sock`, `agent.sock` (SSH agent, 0600), `local.key.wrapped` (SE-wrapped local key), `policy.json` (HMAC), `audit.log` + `audit.head` (HMAC chain), `proton/` (session and SQLCipher DB encrypted with the local key, plus upstream key files encrypted by `pass`).

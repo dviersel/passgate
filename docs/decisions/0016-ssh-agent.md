@@ -33,6 +33,17 @@ An app tab includes the code signature, and the prompt shows team and signing id
 ### The list of offered keys
 While locked the daemon must answer list requests and name the key in a prompt, so it needs public key, comment, title, vault name and item ids without Touch ID. The list is a keychain item in the daemon's access group, next to the policy generation (ADR 0013), so no other program can read or change it (INV-3). A plain file was rejected: another process could swap titles, so that a prompt names a harmless key while an important one is used. After approval the daemon checks that the item it read still has that id, key, title and vault. If not, it denies.
 
+A changed name is updated in the list. An item in the trash is taken off the list and its unlocks end; otherwise every push would ask for a touch and then fail. Only an item seen in the trash counts. The Proton library leaves out items and vaults it cannot open, for example when fetching a key fails, so an item that is merely missing stays offered.
+
+Without a Proton session nothing can be read, so the daemon refuses before the prompt, unless an unlock serves the request.
+
+### A replaced socket
+The state directory belongs to the user, so any of their programs can move `agent.sock` aside, listen there itself and relay to the daemon. The daemon remembers device and inode of both sockets when it starts serving them. It compares them about once a second, before a signing prompt is shown, before an unlock is used and before it signs after an approval.
+- `agent.sock` missing or replaced: all unlocks end and signatures are refused without a prompt until the daemon restarts, also when the old socket is put back. Honest clients cannot reach the daemon then anyway.
+- `pgated.sock` missing or replaced: a warning in the log, because `pgate` verifies the daemon (INV-8).
+
+This does not catch a swap that is undone between two looks, or a relay that `ssh` is pointed at through `~/.ssh/config`. Nothing in the daemon can. The requester line of the prompt should say `ssh`, signed by Apple, or the owner's own app.
+
 ### Forwarding
 A connection bound with the forwarding flag gets no signatures. Invalid session-bind signatures close the connection, and so does any bind after one without forwarding. Binds with a host key type that cannot be verified here (for example RSA) are accepted, because `ssh` may use them.
 
@@ -53,11 +64,12 @@ Git signs through `ssh-keygen`, which finds an agent only through `SSH_AUTH_SOCK
 - **INV-1:** any process of the user can list the public keys and comments of offered keys, without approval. `pgate ssh lock` needs none either; it only takes access away. A signature may be served from an unlock.
 - **INV-2:** the list of offered keys is protected by the daemon's identity, not by a fingerprint.
 - **INV-4:** SSH unlocks may last longer than 300 s and cover a tab rather than a process, for signatures only. They open nothing else in Proton Pass.
-- **INV-8:** `ssh` cannot check that the agent is genuine. A fake agent cannot obtain a key; it can answer with a key of its own or not answer.
+- **INV-8:** `ssh` cannot check that the agent is genuine. A fake agent cannot obtain a key. It can answer with a key of its own, not answer, or pass requests on to the daemon, so that a prompt the owner expects unlocks the key for the relay's tab. See "A replaced socket".
 
 ## Consequences
-- Unlocked SSH keys stay in daemon memory for hours instead of seconds.
+- Unlocked SSH keys stay in daemon memory for hours instead of seconds. A key that is already unlocked keeps signing for up to 8 hours after a change in Proton Pass; `pgate ssh lock` ends that.
+- Killing the daemon loses the buffered records of signatures made under an unlock (ADR 0005), and any program of the user can do that.
 - Anything that runs in an unlocked tab can use that key. See `docs/THREAT_MODEL.md` for the other residual risks.
-- Refusing forwarding depends on the client sending `session-bind@openssh.com` (OpenSSH 8.9 or later).
+- Refusing forwarding depends on the client sending `session-bind@openssh.com` (OpenSSH 8.9 or later). SSH libraries that forward without it are not noticed.
 - Screen lock detection reads an undocumented key of the macOS session dictionary. Check it after each major macOS update.
 - `PeerIdentifier` gains `identify_client`, `KeyGuard` gains the offered-key list, and there is a new `SessionMonitor` trait (`docs/BACKENDS.md`).
