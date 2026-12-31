@@ -49,6 +49,7 @@ Or by hand:
    ```sh
    sudo ditto Passgate.app /Applications/Passgate.app
    sudo install -m 0755 -o root -g wheel pgate /usr/local/bin/pgate
+   sudo ln -s pgate /usr/local/bin/pgate-ssh-sign                # for git commit signing
    /Applications/Passgate.app/Contents/MacOS/pgated --register   # starts the background daemon
    pgate status                                                  # should report the daemon as verified
    ```

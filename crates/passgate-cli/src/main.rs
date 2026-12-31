@@ -11,6 +11,7 @@ mod envfile;
 mod envimport;
 mod exit;
 mod ssh;
+mod sshsign;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -252,6 +253,11 @@ enum AuditCmd {
 }
 
 fn main() -> ExitCode {
+    // Before anything else: as the signing helper, the arguments are
+    // `ssh-keygen`'s and not ours.
+    if std::env::args_os().next().is_some_and(|argv0| sshsign::is_helper(&argv0)) {
+        return sshsign::run();
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {

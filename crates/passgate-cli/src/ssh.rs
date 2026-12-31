@@ -6,6 +6,7 @@
 use std::io::{IsTerminal as _, Read as _};
 use std::path::Path;
 
+use passgate_domain::naming;
 use passgate_domain::sanitize::escape_for_display;
 use passgate_proto::{Request, Response, SecretValue, SshKeyInfo};
 use passgate_ssh::{KeyError, SigningKey};
@@ -144,7 +145,12 @@ fn print_key(json_out: bool, key: &SshKeyInfo) {
          Host github.com\n  \
          IdentityAgent \"~/Library/Application Support/Passgate/agent.sock\"\n  \
          IdentityFile ~/.ssh/{name}.pub\n  \
-         IdentitiesOnly yes"
+         IdentitiesOnly yes\n\n\
+         To sign git commits with this key:\n  \
+         git config --global gpg.format ssh\n  \
+         git config --global gpg.ssh.program {helper}\n  \
+         git config --global user.signingkey ~/.ssh/{name}.pub",
+        helper = naming::SSH_SIGN_BINARY
     );
 }
 

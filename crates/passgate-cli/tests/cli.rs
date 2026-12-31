@@ -46,7 +46,9 @@ impl Env {
         let s2 = socket.clone();
         rt.block_on(async move {
             let listener = tokio::net::UnixListener::bind(&s2).unwrap();
-            tokio::spawn(daemon.serve(listener));
+            tokio::spawn(Arc::clone(&daemon).serve(listener));
+            let agent = tokio::net::UnixListener::bind(s2.with_file_name("agent.sock")).unwrap();
+            tokio::spawn(daemon.serve_agent(agent));
         });
         Self { dir, socket, _rt: rt }
     }
@@ -573,6 +575,10 @@ fn ssh_create_prints_only_the_public_key_on_stdout() {
         "  IdentityAgent \"~/Library/Application Support/Passgate/agent.sock\"",
         "  IdentityFile ~/.ssh/github-work.pub",
         "  IdentitiesOnly yes",
+        "To sign git commits with this key:",
+        "  git config --global gpg.format ssh",
+        "  git config --global gpg.ssh.program pgate-ssh-sign",
+        "  git config --global user.signingkey ~/.ssh/github-work.pub",
     ] {
         assert!(err.lines().any(|l| l == line), "{line:?} not in {err}");
     }
@@ -699,4 +705,90 @@ fn policy_set_ssh_unlock() {
         .stdout(predicate::str::contains("ssh-unlock           0 s\n"));
     let unknown = e.pgate().args(["policy", "set", "nope", "1"]).assert().code(8);
     assert!(String::from_utf8_lossy(&unknown.get_output().stderr).contains("ssh-unlock"));
+}
+
+const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+
+/// `pgate` under its second name, as the installed symlink gives it.
+fn sign_helper(dir: &Path) -> PathBuf {
+    let helper = dir.join("pgate-ssh-sign");
+    std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("pgate"), &helper).unwrap();
+    helper
+}
+
+#[test]
+fn git_commit_is_signed_through_the_helper() {
+    let has_git = std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !has_git || !Path::new(SSH_KEYGEN).exists() {
+        eprintln!("skipped: needs git and {SSH_KEYGEN}");
+        return;
+    }
+    let e = Env::start();
+    e.user("approve");
+    let (public, _) = ssh(&e, &["create", "--vault", "Work", "--title", "git"], "");
+    let helper = sign_helper(e.dir.path());
+    std::fs::write(e.path("key.pub"), &public).unwrap();
+    std::fs::write(e.path("allowed_signers"), format!("test@example.com {public}")).unwrap();
+    let config = format!(
+        "[user]\n\tname = Test\n\temail = test@example.com\n\tsigningkey = {}\n\
+         [gpg]\n\tformat = ssh\n\
+         [gpg \"ssh\"]\n\tprogram = {}\n\tallowedSignersFile = {}\n",
+        e.path("key.pub").display(),
+        helper.display(),
+        e.path("allowed_signers").display(),
+    );
+    std::fs::write(e.path("gitconfig"), config).unwrap();
+    std::fs::create_dir(e.path("repo")).unwrap();
+    // A cleared environment: neither the user's git config nor their SSH
+    // agent can take part.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(e.path("repo"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", e.dir.path())
+            .env("TMPDIR", e.dir.path())
+            .env("GIT_CONFIG_GLOBAL", e.path("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PASSGATE_AGENT_SOCKET", e.path("agent.sock"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "git {args:?}: {stderr}");
+        stderr
+    };
+    git(&["init", "--quiet"]);
+    let before = e.prompt_count();
+    git(&["commit", "--quiet", "--allow-empty", "-S", "-m", "signed"]);
+    let verified = git(&["verify-commit", "HEAD"]);
+    assert!(verified.contains("Good \"git\" signature for test@example.com"), "{verified}");
+    assert_eq!(e.prompt_count(), before + 1, "one prompt, for the signature");
+}
+
+#[test]
+fn sign_helper_passes_arguments_streams_and_exit_code_through() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !Path::new(SSH_KEYGEN).exists() {
+        eprintln!("skipped: no {SSH_KEYGEN} on this machine");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let helper = sign_helper(dir.path());
+    let (_, public) = passgate_testkit::canary::ssh_key();
+    // A file name that is not UTF-8 and does not exist, and a key on stdin.
+    let missing = OsStr::from_bytes(b"no-such-\xff-file");
+    let cases: [(&[&OsStr], &str); 2] =
+        [(&["-l".as_ref(), "-f".as_ref(), missing], ""), (&["-l".as_ref(), "-f".as_ref(), "-".as_ref()], &public)];
+    for (args, stdin) in cases {
+        let run = |program: &Path| {
+            let mut c = Command::from_std(std::process::Command::new(program));
+            c.args(args).current_dir(dir.path()).env("HOME", dir.path()).write_stdin(stdin).output().unwrap()
+        };
+        let (ours, real) = (run(&helper), run(Path::new(SSH_KEYGEN)));
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+        assert_eq!((ours.stdout, ours.stderr), (real.stdout, real.stderr), "{args:?}");
+    }
 }
