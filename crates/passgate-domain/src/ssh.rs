@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::RequesterKey;
+use crate::identity::{CodeSignature, RequesterKey};
 use crate::time::Timestamp;
 
 /// Where a signing request comes from, as established by the daemon from
@@ -35,9 +35,14 @@ pub enum Tab {
         pid_version: u64,
         /// Executable path.
         executable: PathBuf,
-        /// Application name, shown in prompts. Like every other field it takes
-        /// part in equality, so an unlock only covers the same name.
+        /// Application name, shown in prompts. It is the name of the bundle's
+        /// folder, which anyone can choose, so prompts show the signature next
+        /// to it. Like every other field it takes part in equality, so an
+        /// unlock only covers the same name.
         name: String,
+        /// Verified signature of the application. Backends give no tab to an
+        /// application that is unsigned or has an empty team id.
+        signature: CodeSignature,
     },
 }
 
@@ -54,11 +59,16 @@ impl Tab {
                 executable.push(format!("\0terminal\0{device}"));
                 (*leader_pid, *leader_version)
             }
-            Some(Self::App { pid, pid_version, executable: path, name }) => {
+            Some(Self::App { pid, pid_version, executable: path, name, signature }) => {
                 executable.push("\0app\0");
                 executable.push(path);
                 executable.push("\0");
                 executable.push(name);
+                executable.push(match signature {
+                    CodeSignature::Apple { signing_id } => format!("\0apple\0{signing_id}"),
+                    CodeSignature::Signed { team_id, signing_id } => format!("\0signed\0{team_id}\0{signing_id}"),
+                    CodeSignature::Unsigned => "\0unsigned".to_owned(),
+                });
                 (*pid, *pid_version)
             }
         };

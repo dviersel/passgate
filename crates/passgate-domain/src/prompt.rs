@@ -165,11 +165,31 @@ fn duration_words(secs: u64) -> String {
     }
 }
 
-/// `In this tab for up to 8 h`; `None` when no unlock follows this approval.
+/// `IntelliJ IDEA (com.jetbrains.intellij, 2ZEFAR8TH3)`,
+/// `Xcode (com.apple.dt.Xcode, Apple)` or `X (UNSIGNED)`.
+///
+/// The name is that of the bundle's folder, which anyone can choose, so the
+/// verified signer always follows it. Each part has its own budget: a long
+/// name cannot push the signer, or what comes after it, out of the line.
+fn app_place(app: &str, signature: &CodeSignature) -> String {
+    let signer = |s: &str| truncate_chars(&escape_name(s), SIGNER_MAX);
+    let signed_by = match signature {
+        CodeSignature::Apple { signing_id } => format!("{}, Apple", signer(signing_id)),
+        CodeSignature::Signed { team_id, signing_id } if !team_id.is_empty() => {
+            format!("{}, {}", signer(signing_id), truncate_chars(&escape_name(team_id), TEAM_MAX))
+        }
+        // Backends give no tab to these; never show them as trusted.
+        CodeSignature::Signed { .. } | CodeSignature::Unsigned => "UNSIGNED".to_owned(),
+    };
+    format!("{} ({signed_by})", name(app))
+}
+
+/// `In this tab for up to 8 h`, with [`app_place`] for an application;
+/// `None` when no unlock follows this approval.
 fn unlock_line(usage: &SshUse, tab: Option<&Tab>, unlock_secs: u64) -> Option<String> {
     let place = match tab? {
         Tab::Terminal { .. } => "this tab".to_owned(),
-        Tab::App { name: app, .. } => name(app),
+        Tab::App { name: app, signature, .. } => app_place(app, signature),
     };
     (unlock_secs > 0 && usage.may_unlock())
         .then(|| line(&format!("In {place} for up to {}", duration_words(unlock_secs))))

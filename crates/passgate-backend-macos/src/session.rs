@@ -10,8 +10,9 @@ use passgate_domain::Tab;
 
 use crate::ffi;
 
-/// Reads the login session from the window server and the kernel. Stateless:
-/// every call asks again.
+/// Reads the login session from the window server and the kernel on every
+/// call. The only state is the highest total sleep seen, kept for the whole
+/// process so that the total never shrinks.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MacSessionMonitor;
 

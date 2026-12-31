@@ -72,7 +72,7 @@ fn describe_use(usage: &SshUse) -> String {
 fn describe_tab(tab: Option<&Tab>) -> String {
     match tab {
         Some(Tab::Terminal { device, .. }) => format!("in ttys {device:#x}"),
-        Some(Tab::App { name, .. }) => format!("in app {}", escape_for_display(name)),
+        Some(Tab::App { name, signature, .. }) => format!("in app {}, {signature}", escape_for_display(name)),
         None => "without a tab".to_owned(),
     }
 }
@@ -137,6 +137,7 @@ impl AuditEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::CodeSignature;
     use crate::operation::ItemKind;
     use crate::ssh::KeyFingerprint;
 
@@ -156,9 +157,18 @@ mod tests {
             describe_operation(&sign(SshUse::Login { user: "git".into() }, Some(tty))),
             r#"use ssh key "github" in "Work" SHA256:abc for login as git in ttys 0x10000007"#
         );
-        let app = Tab::App { pid: 1, pid_version: 1, executable: "/x".into(), name: "IntelliJ IDEA".into() };
+        let app = Tab::App {
+            pid: 1,
+            pid_version: 1,
+            executable: "/x".into(),
+            name: "IntelliJ IDEA".into(),
+            signature: CodeSignature::Signed {
+                team_id: "2ZEFAR8TH3".into(),
+                signing_id: "com.jetbrains.intellij".into(),
+            },
+        };
         let d = describe_operation(&sign(SshUse::GitSignature, Some(app)));
-        assert!(d.ends_with("for a git signature in app IntelliJ IDEA"), "{d}");
+        assert!(d.ends_with("in app IntelliJ IDEA, signed com.jetbrains.intellij (2ZEFAR8TH3)"), "{d}");
         let namespace = format!("a\n{}", "x".repeat(10_000));
         let d = describe_operation(&sign(SshUse::OtherSignature { namespace }, None));
         assert!(d.contains(r#"data for "a\u{000A}x"#) && d.ends_with("without a tab"), "{d}");

@@ -20,7 +20,7 @@ use crate::peer::{display_name, gone, pid_u32};
 /// One process of the chain from a client up to launchd.
 pub(crate) struct Link {
     pub pid: i32,
-    parent: i32,
+    pub parent: i32,
     pub ids: UniqIdentifierInfo,
     /// Display name.
     pub name: String,
@@ -109,16 +109,20 @@ fn terminal_tab(pid: i32, terminal: ffi::Terminal) -> Result<Tab, IdentifyError>
 }
 
 /// The tab of an application without a terminal: `app` must run from an
-/// application bundle and be validly signed.
+/// application bundle and be validly signed, by Apple or by a known team.
 pub(crate) fn app_tab(app: &Link, executable: &Path, signature: &CodeSignature) -> Result<Option<Tab>, IdentifyError> {
-    let Some(name) = bundle_name(executable).filter(|_| *signature != CodeSignature::Unsigned) else {
-        return Ok(None);
+    let signed = match signature {
+        CodeSignature::Apple { .. } => true,
+        CodeSignature::Signed { team_id, .. } => !team_id.is_empty(),
+        CodeSignature::Unsigned => false,
     };
+    let Some(name) = bundle_name(executable).filter(|_| signed) else { return Ok(None) };
     Ok(Some(Tab::App {
         pid: pid_u32(app.pid)?,
         pid_version: app.pid_version()?,
         executable: executable.to_owned(),
         name,
+        signature: signature.clone(),
     }))
 }
 

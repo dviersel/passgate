@@ -227,8 +227,8 @@ unsafe extern "C" {
     safe fn CGSessionCopyCurrentDictionary() -> Option<NonNull<CFDictionary>>;
 }
 
-/// Whether the screen of this login session is locked, or `None` if that
-/// cannot be determined (no GUI session, or an unexpected answer).
+/// Whether this login session is locked, or `None` if that cannot be
+/// determined (no GUI session, or an unexpected answer).
 pub(crate) fn screen_locked() -> Option<bool> {
     let session = CGSessionCopyCurrentDictionary()?;
     #[allow(unsafe_code)]
@@ -236,13 +236,19 @@ pub(crate) fn screen_locked() -> Option<bool> {
     let session = unsafe { CFRetained::from_raw(session) };
     #[allow(unsafe_code)]
     // SAFETY: as in `dict_string`: the session dictionary has CFString keys
-    // and CFType values; the value type is checked with a downcast below.
-    let session: &CFDictionary<CFString, CFType> = unsafe { session.cast_unchecked() };
-    // The key is only there while the screen is locked.
-    match session.get(&CFString::from_static_str("CGSSessionScreenIsLocked")) {
-        None => Some(false),
-        Some(value) => value.downcast::<CFBoolean>().ok().map(|locked| locked.as_bool()),
-    }
+    // and CFType values; `session_locked` checks the value types with a
+    // downcast.
+    session_locked(unsafe { session.cast_unchecked() })
+}
+
+/// Decodes the session dictionary. A session that is not on the console
+/// (fast user switching) counts as locked: its owner is not at the screen.
+pub(crate) fn session_locked(session: &CFDictionary<CFString, CFType>) -> Option<bool> {
+    let flag = |value: CFRetained<CFType>| value.downcast::<CFBoolean>().ok().map(|b| b.as_bool());
+    let on_console = flag(session.get(&CFString::from_static_str("kCGSSessionOnConsoleKey"))?)?;
+    // This key is only there while the screen is locked.
+    let locked = session.get(&CFString::from_static_str("CGSSessionScreenIsLocked")).map_or(Some(false), flag)?;
+    Some(locked || !on_console)
 }
 
 /// Absolute executable path of `pid` (`proc_pidpath`).

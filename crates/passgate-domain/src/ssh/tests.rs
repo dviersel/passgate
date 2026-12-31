@@ -5,6 +5,7 @@ use std::time::Duration;
 use proptest::prelude::*;
 
 use super::*;
+use crate::identity::CodeSignature;
 use crate::test_support::*;
 
 const T0: Timestamp = Timestamp(1_000);
@@ -19,7 +20,12 @@ fn tty(device: u32) -> Tab {
 }
 
 fn app(name: &str) -> Tab {
-    Tab::App { pid: 40, pid_version: 2, executable: PathBuf::from("/Applications/X.app/x"), name: name.into() }
+    app_signed(name, CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.example.x".into() })
+}
+
+fn app_signed(name: &str, signature: CodeSignature) -> Tab {
+    let executable = PathBuf::from("/Applications/X.app/x");
+    Tab::App { pid: 40, pid_version: 2, executable, name: name.into(), signature }
 }
 
 fn login() -> SshUse {
@@ -37,6 +43,15 @@ fn inv4_unlock_serves_only_its_key_and_tab() {
     let reused = Tab::Terminal { device: 1, leader_pid: 40, leader_version: 3 };
     assert!(!set.covers(&key("SHA256:a"), Some(&reused), &login(), T0));
     assert!(!set.covers(&key("SHA256:a"), Some(&app("X")), &login(), T0));
+}
+
+#[test]
+fn inv4_unlock_does_not_pass_to_another_signature() {
+    let mut set = SshUnlockSet::default();
+    set.insert(key("SHA256:a"), app("X"), T0, TTL);
+    assert!(set.covers(&key("SHA256:a"), Some(&app("X")), &login(), T0));
+    let other = CodeSignature::Signed { team_id: "ZZZZZ12345".into(), signing_id: "com.example.x".into() };
+    assert!(!set.covers(&key("SHA256:a"), Some(&app_signed("X", other)), &login(), T0));
 }
 
 #[test]
@@ -103,7 +118,16 @@ fn zero_ttl_creates_nothing() {
 
 #[test]
 fn limiter_keys_are_per_tab_and_never_a_real_requester() {
-    let tabs = [tty(1), tty(2), app("X"), app("Y")];
+    let tabs = [
+        tty(1),
+        tty(2),
+        app("X"),
+        app("Y"),
+        app_signed("X", CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.example.y".into() }),
+        app_signed("X", CodeSignature::Signed { team_id: "ZZZZZ12345".into(), signing_id: "com.example.x".into() }),
+        app_signed("X", CodeSignature::Apple { signing_id: "com.example.x".into() }),
+        app_signed("X", CodeSignature::Unsigned),
+    ];
     let mut keys: Vec<_> = tabs.iter().map(|t| Tab::limiter_key(Some(t))).collect();
     keys.push(Tab::limiter_key(None));
     assert_eq!(keys.last().unwrap().pid, 0);

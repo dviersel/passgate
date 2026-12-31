@@ -11,8 +11,12 @@ use passgate_domain::Tab;
 pub struct SessionState {
     /// Whether the screen is locked.
     pub locked: bool,
-    /// Total time the machine slept since boot. It only grows, so a caller
+    /// Total time the machine slept since boot. It never shrinks, so a caller
     /// that keeps the last value notices a sleep whenever it looks again.
+    ///
+    /// The value has an error of up to 1 ms and can rise by that much without
+    /// any sleep. Callers must allow a margin (such as 1 s) and not compare
+    /// for equality.
     pub slept: Duration,
 }
 

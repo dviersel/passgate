@@ -12,6 +12,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
 use passgate_backend_api::{
     ApprovalBackend, ApprovalError, ClientIdentity, DaemonVerifier, IdentifyError, KeyError, KeyGuard, PeerIdentifier,
     PeerInfo, PromptCancel, SessionMonitor, VerifyError,
@@ -641,6 +642,7 @@ fn app_tab_lives_as_long_as_that_process() {
         pid_version,
         executable: "/Applications/Some.app/Contents/MacOS/some".into(),
         name: "Some".into(),
+        signature: CodeSignature::Signed { team_id: TEAM.into(), signing_id: "com.example.some".into() },
     };
     let (tab, reused) = (app(version), app(version + 1));
     let monitor = MacSessionMonitor;
@@ -665,9 +667,13 @@ fn inv11_app_tab_needs_a_bundle_and_a_signature() {
             pid_version: ffi::uniq_info(pid).unwrap().pid_version().unwrap(),
             executable: path.into(),
             name: "Some App".into(),
+            signature: signed.clone(),
         })
     );
-    assert_eq!(tab::app_tab(&link, path, &CodeSignature::Unsigned).unwrap(), None);
+    let no_team = CodeSignature::Signed { team_id: String::new(), signing_id: "com.example.some".into() };
+    for untrusted in [CodeSignature::Unsigned, no_team] {
+        assert_eq!(tab::app_tab(&link, path, &untrusted).unwrap(), None, "{untrusted:?}");
+    }
     for outside in ["/usr/bin/some", "/tmp/x.app/some", "/tmp/Contents/MacOS/some", "/tmp/xapp/Contents/MacOS/some"] {
         assert_eq!(tab::app_tab(&link, Path::new(outside), &signed).unwrap(), None, "{outside}");
     }
@@ -692,6 +698,51 @@ fn inv11_changed_chain_is_refused() {
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(tab::recheck(&chain), Err(IdentifyError::ProcessGone));
+}
+
+/// INV-11: a pid that now names another process image, or a process with
+/// another parent, is a changed chain even though the pid still exists.
+#[test]
+fn inv11_reused_pid_and_new_parent_are_refused() {
+    let changed = |change: fn(&mut Link)| {
+        let mut chain = tab::chain_from(me().0).unwrap();
+        change(&mut chain[0]);
+        tab::recheck(&chain)
+    };
+    assert_eq!(changed(|_| ()), Ok(()));
+    assert_eq!(changed(|link| link.ids.id_version += 1), Err(IdentifyError::ProcessGone));
+    assert_eq!(changed(|link| link.ids.unique_id += 1), Err(IdentifyError::ProcessGone));
+    assert_eq!(changed(|link| link.parent = 1), Err(IdentifyError::ProcessGone));
+}
+
+/// INV-11: only a session on the console without the lock key is unlocked;
+/// a session switched away from counts as locked, an odd answer as unknown.
+#[test]
+fn inv11_session_dictionary_decoding() {
+    let yes: &CFType = CFBoolean::new(true);
+    let no: &CFType = CFBoolean::new(false);
+    let text = CFString::from_static_str("1");
+    let odd: &CFType = &text;
+    let decode = |console: Option<&CFType>, locked: Option<&CFType>| {
+        let console_key = CFString::from_static_str("kCGSSessionOnConsoleKey");
+        let locked_key = CFString::from_static_str("CGSSessionScreenIsLocked");
+        let entries = [(&*console_key, console), (&*locked_key, locked)];
+        let (keys, values): (Vec<_>, Vec<_>) = entries.into_iter().filter_map(|(k, v)| Some((k, v?))).unzip();
+        ffi::session_locked(&CFDictionary::from_slices(&keys, &values))
+    };
+    assert_eq!(decode(Some(yes), None), Some(false));
+    assert_eq!(decode(Some(yes), Some(no)), Some(false));
+    assert_eq!(decode(Some(yes), Some(yes)), Some(true));
+    assert_eq!(decode(Some(yes), Some(odd)), None);
+
+    assert_eq!(decode(Some(no), None), Some(true), "another user is at the console");
+    assert_eq!(decode(Some(no), Some(no)), Some(true));
+    assert_eq!(decode(Some(no), Some(yes)), Some(true));
+
+    for console in [None, Some(odd)] {
+        assert_eq!(decode(console, None), None);
+        assert_eq!(decode(console, Some(no)), None);
+    }
 }
 
 #[test]

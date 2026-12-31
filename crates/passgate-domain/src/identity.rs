@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::sanitize::escape_for_display;
 
 /// Code-signing status of an executable.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CodeSignature {
     /// An Apple platform binary. Only a platform backend may produce this,
     /// after the code satisfied the `anchor apple` requirement.

@@ -212,7 +212,8 @@ fn inv6_ssh_other_namespace_prompt() {
 
 #[test]
 fn inv6_ssh_gui_app_prompt() {
-    let tab = Tab::App { pid: 7, pid_version: 1, executable: PathBuf::from("/x"), name: "IntelliJ IDEA".into() };
+    let signature = CodeSignature::Signed { team_id: "2ZEFAR8TH3".into(), signing_id: "com.jetbrains.intellij".into() };
+    let tab = app_tab("IntelliJ IDEA", signature);
     let who = ssh_requester(&["git", "IntelliJ IDEA"]);
     let op = sign(git_login(), Some(tab), 28_800, Some("IntelliJ IDEA"));
     insta::assert_snapshot!(prompt_for(&request(1, who, op)).render());
@@ -424,4 +425,42 @@ fn inv6_create_prompt_field_list_is_bounded() {
     assert!(fields_line.chars().count() <= MAX_LINE_CHARS);
     let shown = fields_line.matches(", ").count() + 1;
     assert!(fields_line.ends_with(&format!("… and {} more", 200 - shown)), "{fields_line}");
+}
+
+fn app_tab(name: &str, signature: CodeSignature) -> Tab {
+    Tab::App { pid: 7, pid_version: 1, executable: PathBuf::from("/x"), name: name.into(), signature }
+}
+
+/// The unlock line of an 8 hour unlock in an application.
+fn app_unlock_line(name: &str, signature: CodeSignature) -> String {
+    unlock_line(&SshUse::GitSignature, Some(&app_tab(name, signature)), 8 * 3600).unwrap()
+}
+
+#[test]
+fn inv6_app_unlock_line_states_who_signed_the_app() {
+    let apple = CodeSignature::Apple { signing_id: "com.apple.dt.Xcode".into() };
+    assert_eq!(app_unlock_line("Xcode", apple), "In Xcode (com.apple.dt.Xcode, Apple) for up to 8 h");
+    let no_team = CodeSignature::Signed { team_id: String::new(), signing_id: "com.apple.dt.Xcode".into() };
+    for untrusted in [CodeSignature::Unsigned, no_team] {
+        assert_eq!(app_unlock_line("Xcode", untrusted), "In Xcode (UNSIGNED) for up to 8 h");
+    }
+}
+
+/// INV-6: the folder name of an application is chosen freely. However long
+/// or strange, it cannot push the signer or the duration out of the line.
+#[test]
+fn inv6_hostile_app_name_cannot_hide_signer_or_duration() {
+    let signature = CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.example.evil".into() };
+    let end = " (com.example.evil, ABCDE12345) for up to 8 h";
+    for name in ["Xcode ".repeat(500), "\n\u{202E}·\"".repeat(500), "\u{1F600}".repeat(500), "日".repeat(500)] {
+        let l = app_unlock_line(&name, signature.clone());
+        assert!(l.ends_with(end), "{l}");
+        assert!(l.contains('…') && l.chars().count() <= MAX_LINE_CHARS, "{l}");
+        assert!(!l.contains(['\n', '\u{202E}', '·', '"']), "{l}");
+    }
+    // Everything at its longest still leaves room for the duration.
+    let long = CodeSignature::Signed { team_id: "T".repeat(500), signing_id: "s\n".repeat(500) };
+    let l = app_unlock_line(&"x".repeat(500), long);
+    assert!(l.ends_with("TT…) for up to 8 h") && l.contains("(s\\u{000A}s"), "{l}");
+    assert!(l.chars().count() <= MAX_LINE_CHARS && !l.contains('\n'), "{l}");
 }
