@@ -165,11 +165,13 @@ fn duration_words(secs: u64) -> String {
     }
 }
 
-/// `IntelliJ IDEA (com.jetbrains.intellij, 2ZEFAR8TH3)`,
-/// `Xcode (com.apple.dt.Xcode, Apple)` or `X (UNSIGNED)`.
+/// `"IntelliJ IDEA" (com.jetbrains.intellij, 2ZEFAR8TH3)`,
+/// `"Xcode" (com.apple.dt.Xcode, Apple)` or `"X" (UNSIGNED)`.
 ///
 /// The name is that of the bundle's folder, which anyone can choose, so the
-/// verified signer always follows it. Each part has its own budget: a long
+/// verified signer always follows it. The quotes keep a name such as
+/// `X (com.apple.dt.X, Apple)` apart from the signer; a quote in the name is
+/// escaped, so it cannot close them. Each part has its own budget: a long
 /// name cannot push the signer, or what comes after it, out of the line.
 fn app_place(app: &str, signature: &CodeSignature) -> String {
     let signer = |s: &str| truncate_chars(&escape_name(s), SIGNER_MAX);
@@ -181,7 +183,7 @@ fn app_place(app: &str, signature: &CodeSignature) -> String {
         // Backends give no tab to these; never show them as trusted.
         CodeSignature::Signed { .. } | CodeSignature::Unsigned => "UNSIGNED".to_owned(),
     };
-    format!("{} ({signed_by})", name(app))
+    format!("\"{}\" ({signed_by})", name(app))
 }
 
 /// `In this tab for up to 8 h`, with [`app_place`] for an application;

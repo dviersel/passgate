@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::decision::{AllowVia, DenyReason};
 use crate::operation::{AccessRequest, Operation};
-use crate::sanitize::{escape_for_display, truncate_chars};
+use crate::sanitize::{escape_for_display, escape_name, truncate_chars};
 use crate::ssh::{SshUse, Tab};
 use crate::time::Timestamp;
 
@@ -72,7 +72,8 @@ fn describe_use(usage: &SshUse) -> String {
 fn describe_tab(tab: Option<&Tab>) -> String {
     match tab {
         Some(Tab::Terminal { device, .. }) => format!("in ttys {device:#x}"),
-        Some(Tab::App { name, signature, .. }) => format!("in app {}, {signature}", escape_for_display(name)),
+        // `escape_name` also escapes quotes, so the name cannot close them.
+        Some(Tab::App { name, signature, .. }) => format!("in app \"{}\", {signature}", escape_name(name)),
         None => "without a tab".to_owned(),
     }
 }
@@ -157,18 +158,25 @@ mod tests {
             describe_operation(&sign(SshUse::Login { user: "git".into() }, Some(tty))),
             r#"use ssh key "github" in "Work" SHA256:abc for login as git in ttys 0x10000007"#
         );
-        let app = Tab::App {
+        let app = |name: &str| Tab::App {
             pid: 1,
             pid_version: 1,
             executable: "/x".into(),
-            name: "IntelliJ IDEA".into(),
+            name: name.into(),
             signature: CodeSignature::Signed {
                 team_id: "2ZEFAR8TH3".into(),
                 signing_id: "com.jetbrains.intellij".into(),
             },
         };
-        let d = describe_operation(&sign(SshUse::GitSignature, Some(app)));
-        assert!(d.ends_with("in app IntelliJ IDEA, signed com.jetbrains.intellij (2ZEFAR8TH3)"), "{d}");
+        for (name, shown) in [
+            ("IntelliJ IDEA", r#""IntelliJ IDEA""#),
+            ("X (com.apple.dt.X, Apple)", r#""X (com.apple.dt.X, Apple)""#),
+            ("X\" (com.apple.dt.X, Apple)", r#""X\u{0022} (com.apple.dt.X, Apple)""#),
+        ] {
+            let d = describe_operation(&sign(SshUse::GitSignature, Some(app(name))));
+            let end = format!("for a git signature in app {shown}, signed com.jetbrains.intellij (2ZEFAR8TH3)");
+            assert!(d.ends_with(&end), "{d}");
+        }
         let namespace = format!("a\n{}", "x".repeat(10_000));
         let d = describe_operation(&sign(SshUse::OtherSignature { namespace }, None));
         assert!(d.contains(r#"data for "a\u{000A}x"#) && d.ends_with("without a tab"), "{d}");
