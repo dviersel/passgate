@@ -61,6 +61,7 @@ pub(crate) const DOT_LETTERS: &[char] = &[
     '\u{06F0}',  // extended Arabic-Indic zero
     '\u{119E}',  // Hangul jungseong araea
     '\u{1427}',  // Canadian syllabics final middle dot
+    '\u{18DF}',  // Canadian syllabics final raised dot (drawn higher)
     '\u{318D}',  // Hangul araea
     '\u{A78F}',  // Latin sinological dot
     '\u{11066}', // Brahmi zero
@@ -88,8 +89,8 @@ pub(crate) const QUOTE_LETTERS: &[char] = &[
 ///
 /// Letters and digits of any script stay readable, except the listed ones
 /// that draw as `·` or `"` (`DOT_LETTERS`, `QUOTE_LETTERS`). This is not
-/// a general look-alike check: letters that resemble other letters, a raised
-/// dot or a pair of single primes still pass.
+/// a general look-alike check: letters that resemble other letters, other
+/// raised dots and a pair of single primes still pass.
 pub fn escape_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -166,7 +167,7 @@ mod tests {
             assert!(c.is_alphanumeric(), "{c:?} would be escaped anyway");
             assert_eq!(escape_name(&format!("a{c}b")), format!("a\\u{{{:04X}}}b", u32::from(*c)));
         }
-        for c in ['\u{A78F}', '\u{1427}', '\u{318D}', '\u{02BA}', '\u{02EE}', '\u{05F4}'] {
+        for c in ['\u{A78F}', '\u{1427}', '\u{18DF}', '\u{318D}', '\u{02BA}', '\u{02EE}', '\u{05F4}'] {
             assert!(escape_name(&c.to_string()).starts_with("\\u{"), "{c:?}");
         }
         assert_eq!(escape_name("Café 日本 (Work-2)"), "Café 日本 (Work-2)");
