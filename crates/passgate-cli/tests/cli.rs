@@ -567,10 +567,10 @@ fn ssh_create_prints_only_the_public_key_on_stdout() {
     assert!(out.starts_with("ssh-ed25519 ") && out.ends_with(" GitHub (work)\n"), "{out:?}");
     assert_eq!(out.lines().count(), 1);
     for line in [
-        "Save the public key as ~/.ssh/github-work-.pub, then add this above any \"Host *\" in ~/.ssh/config:",
+        "Save the public key as ~/.ssh/github-work.pub, then add this above any \"Host *\" in ~/.ssh/config:",
         "Host github.com",
         "  IdentityAgent \"~/Library/Application Support/Passgate/agent.sock\"",
-        "  IdentityFile ~/.ssh/github-work-.pub",
+        "  IdentityFile ~/.ssh/github-work.pub",
         "  IdentitiesOnly yes",
     ] {
         assert!(err.lines().any(|l| l == line), "{line:?} not in {err}");
@@ -617,7 +617,7 @@ fn ssh_import_refuses_before_the_daemon_is_asked() {
         c.args(["ssh", "import", "--vault", "Work", "--title", "k"]).write_stdin(stdin);
         c.assert().stdout("")
     };
-    for label in ["RSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+    for label in ["RSA PRIVATE KEY", "DSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
         import(format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n")).code(8).stderr(
             predicate::str::contains("not in OpenSSH format").and(predicate::str::contains("ssh-keygen -p -f <file>")),
         );

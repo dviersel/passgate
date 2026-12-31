@@ -22,7 +22,7 @@ use crate::Daemon;
 use crate::access::ApprovalMode;
 use crate::conn::Conn;
 use crate::policy_store::strictest;
-use crate::ssh::keys::{self, SshJob};
+use crate::ssh::keys::SshJob;
 
 pub(crate) fn err(code: ErrorCode, message: impl Into<String>) -> Response {
     Response::Error { code, message: message.into() }
@@ -34,7 +34,7 @@ enum Work {
     Ssh(SshJob),
 }
 
-fn denied(reason: DenyReason) -> Response {
+pub(crate) fn denied(reason: DenyReason) -> Response {
     let msg = match reason {
         DenyReason::RunDisabled => "run and inject are disabled by policy",
         DenyReason::WritesDisabled => "writes are disabled by policy",
@@ -205,7 +205,7 @@ impl Daemon {
 
     /// Handles one request end to end.
     pub(crate) async fn dispatch(
-        &self,
+        self: &Arc<Self>,
         request: Request,
         identity: Result<ProcessIdentity, IdentifyError>,
         conn: &mut Conn,
@@ -234,7 +234,7 @@ impl Daemon {
             | Request::SshImport { .. }
             | Request::SshAdd { .. }
             | Request::SshRemove { .. }
-            | Request::SshList => keys::prepare(request).await.map(|(op, job)| (op, Work::Ssh(job))),
+            | Request::SshList => self.prepare_ssh(request).await.map(|(op, job)| (op, Work::Ssh(job))),
             other => operation_for(&other).map(|op| (op, Work::Item(other))),
         };
         let (op, work) = match work {
@@ -271,8 +271,9 @@ impl Daemon {
                     return denied(reason);
                 }
                 match other {
+                    Work::Item(Request::Delete { reference }) => self.delete_item(reference, conn).await,
                     Work::Item(request) => self.serve_request(request).await,
-                    Work::Ssh(job) => self.serve_ssh(job, clears).await,
+                    Work::Ssh(job) => self.serve_ssh(job, clears, conn).await,
                 }
             }
         }
@@ -331,13 +332,13 @@ impl Daemon {
             Request::Edit { reference, changes } => {
                 v.edit(&reference, changes).await.map_or_else(|e| vault_err(&e), |()| Response::Ok)
             }
-            Request::Delete { reference } => self.delete_item(&reference).await,
             Request::PolicySet(change) => self.set_policy(change).await,
             Request::AuditTail { n } => self.audit_tail(n),
             Request::Status
             | Request::PolicyShow
             | Request::Login
             | Request::Logout
+            | Request::Delete { .. }
             | Request::SshCreate { .. }
             | Request::SshImport { .. }
             | Request::SshAdd { .. }

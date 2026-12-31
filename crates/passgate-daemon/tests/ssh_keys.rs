@@ -6,6 +6,7 @@ mod common;
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use passgate_backend_api::{KeyGuard, VaultPort};
@@ -138,7 +139,12 @@ async fn inv4_create_import_add_remove_always_prompt() {
         remove("pass://Work/one"),
     ];
     for (n, request) in requests.into_iter().enumerate() {
-        approved(&h, request).await;
+        let response = approved(&h, request).await;
+        let as_expected = matches!(
+            (n, &response),
+            (0..=5, Response::SshKey(_)) | (6, Response::Ok) | (7, Response::Error { code: ErrorCode::NotFound, .. })
+        );
+        assert!(as_expected, "request {n}: {response:?}");
         assert_eq!(h.prompts(), n + 1);
     }
     assert_eq!(offered(&h), ["two", "three", "four"]);
@@ -152,8 +158,17 @@ async fn inv6_prompts_name_the_key() {
     approved(&h, create("one")).await;
     approved(&h, add("pass://Work/one")).await;
     approved(&h, remove("pass://Work/one")).await;
+    let pem = ssh_key().0;
+    let imported = key_of(approved(&h, import("two", pem.expose(), None, None)).await);
     let prompts = h.backend.prompts();
-    assert!(prompts[0].contains("Create ssh key item \"one\" (Work)"), "{}", prompts[0]);
+    let offers = "It will be offered to ssh and git";
+    let create: Vec<&str> = prompts[0].lines().collect();
+    assert_eq!(create[..2], ["Create SSH key \"one\" (Work)", offers], "{}", prompts[0]);
+    let import: Vec<&str> = prompts[3].lines().collect();
+    assert_eq!(import[..3], ["Import SSH key \"two\" (Work)", imported.fingerprint.as_str(), offers], "{}", prompts[3]);
+    let Response::Audit(lines) = approved(&h, Request::AuditTail { n: 100 }).await else { panic!() };
+    let audited = format!("import ssh key \"two\" in \"Work\" {}", imported.fingerprint);
+    assert!(lines.iter().any(|l| l.contains(&audited) || l.contains(&audited.replace('"', "\\\""))), "{lines:?}");
     assert!(prompts[1].contains("Offer SSH key \"one\" (Work) to ssh and git"), "{}", prompts[1]);
     assert!(prompts[2].contains("Stop offering SSH key \"one\" (Work)"), "{}", prompts[2]);
 }
@@ -185,6 +200,9 @@ async fn inv10_ssh_writes_denied_when_writes_are_off() {
     for request in requests {
         assert!(is_denied(&approved(&h, request).await));
     }
+    // Refused before the key is opened: a wrong passphrase makes no difference.
+    let locked = keygen(&["-t", "ed25519", "-N", "correct horse"]);
+    assert!(is_denied(&approved(&h, import("c", &locked, None, Some("wrong"))).await));
     assert_eq!(h.prompts(), 0);
     assert!(offered(&h).is_empty());
 }
@@ -336,6 +354,83 @@ async fn delete_and_logout_stop_offering() {
     assert_eq!(offered(&h), ["three"]);
     assert_eq!(approved(&h, Request::Logout).await, Response::Ok);
     assert_eq!(h.backend.offered_ssh_keys().unwrap(), None);
+}
+
+/// Waits for work the daemon finishes after it has answered.
+async fn eventually(what: &str, mut done: impl AsyncFnMut() -> bool) {
+    for _ in 0..500 {
+        if done().await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("never happened: {what}");
+}
+
+async fn unlocked(h: &Harness) -> bool {
+    let Response::Status(s) = h.call(Request::Status).await else { panic!() };
+    s.unlocked
+}
+
+/// A daemon that gives up on a connection after one second.
+async fn impatient() -> Harness {
+    let budgets = Budgets { request: Duration::from_secs(1), ..Budgets::default() };
+    Harness::start_with_budgets(Some(Policy::default()), budgets).await
+}
+
+fn late(response: &Response) -> &str {
+    match response {
+        Response::Error { code: ErrorCode::Internal, message } => message,
+        other => panic!("expected a timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_create_or_import_finishes_after_the_request_timed_out() {
+    let pem = ssh_key().0;
+    for request in [create("k"), import("k", pem.expose(), None, None)] {
+        let h = impatient().await;
+        let slow = h.vault.hold_writes().await;
+        let response = approved(&h, request).await;
+        let message = late(&response);
+        for part in ["may exist", "`pgate ssh list`", "`pgate ssh add \"pass://Work/k\"`"] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        // The key stays for the work that is still running.
+        h.daemon.housekeeping().await;
+        assert!(unlocked(&h).await);
+        assert!(offered(&h).is_empty());
+        drop(slow);
+        eventually("the key is offered", async || offered(&h) == ["k"]).await;
+        eventually("the key is dropped", async || !unlocked(&h).await).await;
+        assert_eq!(key_of(approved(&h, add("pass://Work/k")).await).title, "k");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approved_delete_of_an_offered_key_finishes_after_the_request_timed_out() {
+    let h = impatient().await;
+    approved(&h, create("k")).await;
+    let slow = h.vault.hold_writes().await;
+    let response = approved(&h, Request::Delete { reference: r("pass://Work/k") }).await;
+    let message = late(&response);
+    assert!(message.contains("`pgate ssh list`"), "{message}");
+    h.daemon.housekeeping().await;
+    drop(slow);
+    eventually("the key is withdrawn", async || offered(&h).is_empty()).await;
+    assert_eq!(h.vault.trashed_titles().await, ["k"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_that_takes_too_long_is_given_up_and_says_how_to_check() {
+    let budgets = Budgets { write: Duration::from_millis(100), ..Budgets::default() };
+    let h = Harness::start_with_budgets(Some(Policy::default()), budgets).await;
+    let slow = h.vault.hold_writes().await;
+    let response = approved(&h, create("k")).await;
+    assert!(late(&response).contains("`pgate ssh add"), "{response:?}");
+    eventually("the key is dropped", async || !unlocked(&h).await).await;
+    drop(slow);
+    assert!(offered(&h).is_empty());
 }
 
 #[derive(Clone, Default)]

@@ -5,7 +5,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use passgate_backend_api::{LoginUi, VaultError};
-use passgate_proto::{ClientMsg, DaemonMsg, FrameError, PromptKind, Response, SecretValue, read_frame, write_frame};
+use passgate_proto::{
+    ClientMsg, DaemonMsg, ErrorCode, FrameError, PromptKind, Response, SecretValue, read_frame, write_frame,
+};
 use tokio::net::UnixStream;
 
 /// How long a client may take to send its request.
@@ -16,12 +18,15 @@ pub const PROMPT_ANSWER_TIMEOUT: Duration = Duration::from_secs(300);
 /// A connected client.
 pub struct Conn {
     stream: UnixStream,
+    /// What to answer if the request runs out of time, when "timed out"
+    /// alone would mislead.
+    late: Option<Response>,
 }
 
 impl Conn {
     /// Wraps a stream.
     pub fn new(stream: UnixStream) -> Self {
-        Self { stream }
+        Self { stream, late: None }
     }
 
     /// The stream (for peer identification).
@@ -45,6 +50,18 @@ impl Conn {
     /// Sends progress; errors are ignored (the final response will fail too).
     pub async fn progress(&mut self, text: &str) {
         let _ = self.send(&DaemonMsg::Progress(text.to_owned())).await;
+    }
+
+    /// From here on, answer `response` if the request runs out of time.
+    pub(crate) fn on_timeout(&mut self, response: Response) {
+        self.late = Some(response);
+    }
+
+    /// The answer to a request that ran out of time.
+    pub(crate) fn timed_out(&mut self) -> Response {
+        self.late
+            .take()
+            .unwrap_or_else(|| Response::Error { code: ErrorCode::Denied, message: "request timed out".into() })
     }
 
     /// Sends the final response.

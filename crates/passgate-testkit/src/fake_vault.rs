@@ -3,12 +3,14 @@
 //! adapter. It enforces the key cell like a real adapter: all data
 //! operations fail with `Locked` when the daemon has not unlocked the key.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use passgate_backend_api::{Item, KeyCell, LoginUi, NewItemSpec, VaultError, VaultPort, VaultStatus};
 use passgate_domain::ItemKind;
 use passgate_domain::refs::ItemRef;
 use passgate_proto::{FieldChange, FieldValue, ItemSummary, SecretValue, VaultInfo};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedRwLockWriteGuard, RwLock};
 
 use crate::canary::{AWS_SECRET, CUSTOM_TOKEN, GITHUB_PASSWORD, GITHUB_TOTP, NOTE_TEXT};
 
@@ -33,6 +35,8 @@ struct State {
 pub struct FakeVault {
     key: KeyCell,
     state: Mutex<State>,
+    /// Held for reading by creating an SSH key and by deleting.
+    writes: Arc<RwLock<()>>,
 }
 
 impl FakeVault {
@@ -40,6 +44,7 @@ impl FakeVault {
     pub fn new(key: KeyCell) -> Self {
         Self {
             key,
+            writes: Arc::default(),
             state: Mutex::new(State {
                 logged_in: false,
                 items: Vec::new(),
@@ -101,6 +106,12 @@ impl FakeVault {
             return Err(VaultError::NotLoggedIn);
         }
         Ok(s)
+    }
+
+    /// Makes SSH key creation and deletion wait, like a slow upstream,
+    /// until the guard is dropped.
+    pub async fn hold_writes(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.writes).write_owned().await
     }
 
     /// Titles of trashed items (test inspection).
@@ -275,6 +286,7 @@ impl VaultPort for FakeVault {
         private_key: SecretValue,
         public_key: &str,
     ) -> Result<String, VaultError> {
+        let _open = self.writes.read().await;
         let mut s = self.unlocked().await?;
         let vault = vault_for_new_item(&s, vault, title)?;
         let id = format!("item-new-{}", s.next_id);
@@ -301,6 +313,7 @@ impl VaultPort for FakeVault {
     }
 
     async fn delete(&self, reference: &ItemRef) -> Result<(), VaultError> {
+        let _open = self.writes.read().await;
         let mut s = self.unlocked().await?;
         let id = find(&mut s, reference)?.id.clone();
         let pos = s.items.iter().position(|i| i.id == id).expect("found above");

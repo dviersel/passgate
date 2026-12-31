@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Making SSH keys and managing which ones are offered.
 //!
-//! Everything a request brings is checked before the prompt ([`prepare`]):
-//! `pgate` is not trusted to have done it. Private keys stay in
+//! Everything a request brings is checked before the prompt
+//! ([`Daemon::prepare_ssh`]): `pgate` is not trusted to have done it. Private keys stay in
 //! [`SigningKey`] and [`SecretValue`] and never reach a response or an error
 //! (INV-9).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use passgate_domain::refs::ItemRef;
 use passgate_domain::sanitize::is_deceptive;
-use passgate_domain::{ItemKind, Operation};
+use passgate_domain::{DenyReason, ItemKind, KeyFingerprint, Operation};
 use passgate_proto::{ErrorCode, Request, Response, SecretValue, SshKeyInfo, VaultInfo};
 use passgate_ssh::{KeyError, PublicKeyLine, SigningKey, comment_problem, parse_public};
+use tokio::sync::Semaphore;
+use tracing::warn;
 
 use super::offered::{OfferedKey, OfferedKeys};
 use crate::Daemon;
-use crate::handlers::{err, vault_err};
+use crate::conn::Conn;
+use crate::handlers::{denied, err, vault_err};
 
 /// What to do once an SSH request is approved.
 pub(crate) enum SshJob {
@@ -31,6 +35,8 @@ pub(crate) enum SshJob {
     Add(ItemRef),
     Remove(ItemRef),
     List,
+    /// Writes are off, so the key was not even read.
+    WritesDisabled,
 }
 
 fn bad(message: impl Into<String>) -> Response {
@@ -68,48 +74,94 @@ fn check_names(vault: &str, title: &str) -> Result<(), Response> {
     Ok(())
 }
 
-fn store(vault: String, title: String, key: SigningKey) -> (Operation, SshJob) {
-    let op =
-        Operation::Create { vault: vault.clone(), kind: ItemKind::SshKey, title: title.clone(), fields: Vec::new() };
-    (op, SshJob::Store { vault, title, key: Box::new(key) })
+/// Counts as a request in progress, so that the local key is kept.
+struct Active(Arc<Daemon>);
+
+impl Active {
+    fn new(daemon: Arc<Daemon>) -> Self {
+        daemon.active.fetch_add(1, Ordering::SeqCst);
+        Self(daemon)
+    }
 }
 
-/// Checks an SSH request and names the operation to approve. Nothing is read
-/// or changed here.
-pub(crate) async fn prepare(request: Request) -> Result<(Operation, SshJob), Response> {
-    Ok(match request {
-        Request::SshCreate { vault, title, comment } => {
-            check_names(&vault, &title)?;
-            let comment = comment.filter(|c| !c.is_empty()).unwrap_or_else(|| title.clone());
-            if let Some(problem) = comment_refusal(&comment) {
-                return Err(bad(problem));
-            }
-            let key = SigningKey::generate_ed25519(&comment).map_err(|e| bad(e.to_string()))?;
-            store(vault, title, key)
-        }
-        Request::SshImport { vault, title, comment, private_key, passphrase } => {
-            check_names(&vault, &title)?;
-            // An encrypted key takes a slow key derivation to open.
-            let key = tokio::task::spawn_blocking(move || {
-                SigningKey::from_openssh(private_key.expose(), passphrase.as_ref().map(SecretValue::expose))
-            })
-            .await
-            .map_err(|_| err(ErrorCode::Internal, "cannot read the key"))?
-            .map_err(|e| bad(e.to_string()))?;
-            let key = commented(key, comment.as_deref(), &title, "pass --comment")?;
-            store(vault, title, key)
-        }
-        Request::SshAdd { reference } => {
-            let target = reference.without_field();
-            (Operation::OfferSshKey { target: target.clone() }, SshJob::Add(target))
-        }
-        Request::SshRemove { reference } => {
-            let target = reference.without_field();
-            (Operation::WithdrawSshKey { target: target.clone() }, SshJob::Remove(target))
-        }
-        Request::SshList => (Operation::ListSshKeys, SshJob::List),
-        _ => return Err(bad("unexpected request")),
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runs blocking `work` once `gate` is free. The permit goes with the work,
+/// so giving up on the answer does not let a second one start.
+async fn one_at_a_time<T: Send + 'static>(
+    gate: &Arc<Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let permit = Arc::clone(gate).acquire_owned().await.ok()?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
     })
+    .await
+    .ok()
+}
+
+fn create_op(vault: &str, title: &str) -> Operation {
+    let (vault, title) = (vault.to_owned(), title.to_owned());
+    Operation::Create { vault, kind: ItemKind::SshKey, title, fields: Vec::new() }
+}
+
+fn import_op(vault: &str, title: &str, fingerprint: String) -> Operation {
+    let (vault, title) = (vault.to_owned(), title.to_owned());
+    Operation::ImportSshKey { vault, title, fingerprint: KeyFingerprint(fingerprint) }
+}
+
+impl Daemon {
+    /// Checks an SSH request and names the operation to approve. Nothing is
+    /// read or changed here. While writes are off no key is generated or
+    /// opened: the request goes on to be refused and audited.
+    pub(crate) async fn prepare_ssh(&self, request: Request) -> Result<(Operation, SshJob), Response> {
+        Ok(match request {
+            Request::SshCreate { vault, title, comment } => {
+                check_names(&vault, &title)?;
+                let comment = comment.filter(|c| !c.is_empty()).unwrap_or_else(|| title.clone());
+                if let Some(problem) = comment_refusal(&comment) {
+                    return Err(bad(problem));
+                }
+                let op = create_op(&vault, &title);
+                if !self.precheck_policy().await.allow_writes() {
+                    return Ok((op, SshJob::WritesDisabled));
+                }
+                let key = SigningKey::generate_ed25519(&comment).map_err(|e| bad(e.to_string()))?;
+                (op, SshJob::Store { vault, title, key: Box::new(key) })
+            }
+            Request::SshImport { vault, title, comment, private_key, passphrase } => {
+                check_names(&vault, &title)?;
+                if !self.precheck_policy().await.allow_writes() {
+                    return Ok((import_op(&vault, &title, "not read".into()), SshJob::WritesDisabled));
+                }
+                let open = move || {
+                    SigningKey::from_openssh(private_key.expose(), passphrase.as_ref().map(SecretValue::expose))
+                };
+                let key = one_at_a_time(&self.derivation, open)
+                    .await
+                    .ok_or_else(|| err(ErrorCode::Internal, "cannot read the key"))?
+                    .map_err(|e| bad(e.to_string()))?;
+                let key = commented(key, comment.as_deref(), &title, "pass --comment")?;
+                let op = import_op(&vault, &title, key.public().fingerprint);
+                (op, SshJob::Store { vault, title, key: Box::new(key) })
+            }
+            Request::SshAdd { reference } => {
+                let target = reference.without_field();
+                (Operation::OfferSshKey { target: target.clone() }, SshJob::Add(target))
+            }
+            Request::SshRemove { reference } => {
+                let target = reference.without_field();
+                (Operation::WithdrawSshKey { target: target.clone() }, SshJob::Remove(target))
+            }
+            Request::SshList => (Operation::ListSshKeys, SshJob::List),
+            _ => return Err(bad("unexpected request")),
+        })
+    }
 }
 
 fn info(title: String, vault: String, public: PublicKeyLine) -> SshKeyInfo {
@@ -150,11 +202,48 @@ impl Daemon {
         }
     }
 
+    /// Runs an approved write and its list update to the end, whether or
+    /// not the connection still waits for it, within [`Daemon::write_timeout`].
+    /// The local key is kept until then. `unsure` is what the client is told
+    /// if it cannot wait: what may have happened and how to find out.
+    async fn finish_apart(
+        self: &Arc<Self>,
+        conn: &mut Conn,
+        unsure: String,
+        work: impl Future<Output = Response> + Send + 'static,
+    ) -> Response {
+        conn.on_timeout(err(ErrorCode::Internal, unsure.clone()));
+        let active = Active::new(Arc::clone(self));
+        let me = Arc::clone(self);
+        let message = unsure.clone();
+        let task = tokio::spawn(async move {
+            let response = tokio::time::timeout(me.write_timeout, work).await.unwrap_or_else(|_| {
+                warn!("an SSH key write did not finish in time");
+                err(ErrorCode::Internal, message)
+            });
+            drop(active);
+            me.after_request().await;
+            response
+        });
+        task.await.unwrap_or_else(|_| err(ErrorCode::Internal, unsure))
+    }
+
     /// Serves an approved SSH request. `clears` was taken before the
     /// approval.
-    pub(crate) async fn serve_ssh(&self, job: SshJob, clears: u64) -> Response {
+    pub(crate) async fn serve_ssh(self: &Arc<Self>, job: SshJob, clears: u64, conn: &mut Conn) -> Response {
         let served = match job {
-            SshJob::Store { vault, title, key } => self.store_ssh_key(&vault, title, &key, clears).await,
+            SshJob::Store { vault, title, key } => {
+                let unsure = format!(
+                    "the request timed out; the item \"{title}\" may exist: check `pgate ssh list`, and if it is \
+                     not there run `pgate ssh add \"pass://{vault}/{title}\"`"
+                );
+                let me = Arc::clone(self);
+                let work = async move {
+                    me.store_ssh_key(&vault, title, &key, clears).await.unwrap_or_else(|refused| refused)
+                };
+                return self.finish_apart(conn, unsure, work).await;
+            }
+            SshJob::WritesDisabled => return denied(DenyReason::WritesDisabled),
             SshJob::Add(reference) => self.add_ssh_key(&reference, clears).await,
             SshJob::Remove(reference) => self.remove_ssh_key(&reference).await,
             SshJob::List => self.list_ssh_keys().await,
@@ -268,31 +357,87 @@ impl Daemon {
     }
 
     /// Deletes an item (already approved) and stops offering its key.
-    pub(crate) async fn delete_item(&self, reference: &ItemRef) -> Response {
-        let offered = self.with_offered(OfferedKeys::load).await;
-        // The id is looked up first: the list may know the item under an
-        // older title, and afterwards it cannot be found any more.
-        let id = match &offered {
-            Ok(keys) if !keys.is_empty() => match self.c.vault.read_item(reference).await {
-                Ok(item) => Some(item.id),
-                Err(e) => return vault_err(&e),
+    pub(crate) async fn delete_item(self: &Arc<Self>, reference: ItemRef, conn: &mut Conn) -> Response {
+        match self.with_offered(OfferedKeys::load).await {
+            Ok(keys) if !keys.is_empty() => {
+                self.delete_maybe_offered(&reference, &keys, conn).await.unwrap_or_else(|refused| refused)
+            }
+            listed => match (self.c.vault.delete(&reference).await, listed) {
+                (Err(e), _) => vault_err(&e),
+                (Ok(()), Ok(_)) => Response::Ok,
+                (Ok(()), Err(e)) => still_offered(&e),
             },
-            _ => None,
-        };
-        if let Err(e) = self.c.vault.delete(reference).await {
-            return vault_err(&e);
         }
-        let withdrawn = match (offered, id) {
-            (Err(e), _) => Err(e),
-            (Ok(_), Some(id)) => self.with_offered(move |o| o.remove(&id)).await.map(drop),
-            (Ok(_), None) => Ok(()),
-        };
-        match withdrawn {
-            Ok(()) => Response::Ok,
-            Err(e) => err(
-                ErrorCode::Internal,
-                format!("the item was moved to trash, but its SSH key may still be offered ({e})"),
-            ),
+    }
+
+    async fn delete_maybe_offered(
+        self: &Arc<Self>,
+        reference: &ItemRef,
+        keys: &[OfferedKey],
+        conn: &mut Conn,
+    ) -> Result<Response, Response> {
+        // Resolved once and deleted by id, so that the item trashed is the
+        // one whose key is withdrawn: the list may know it under an older
+        // title, and another item may take its title at any moment.
+        let exact = |vault: &str, item: &str| ItemRef::new(vault, item, None).map_err(|e| bad(e.to_string()));
+        let vault = self.vault_named(reference.vault()).await?;
+        let selected = exact(&vault.id, reference.item())?;
+        let item = self.c.vault.read_item(&selected).await.map_err(|e| vault_err(&e))?;
+        let target = exact(&vault.id, &item.id)?;
+        if !keys.iter().any(|k| k.item_id == item.id) {
+            self.c.vault.delete(&target).await.map_err(|e| vault_err(&e))?;
+            return Ok(Response::Ok);
         }
+        let unsure = format!(
+            "the request timed out; {reference} may be in the trash with its key still offered: check \
+             `pgate ssh list`, and stop offering it with `pgate ssh remove`"
+        );
+        let me = Arc::clone(self);
+        let work = async move {
+            if let Err(e) = me.c.vault.delete(&target).await {
+                return vault_err(&e);
+            }
+            let id = item.id;
+            match me.with_offered(move |o| o.remove(&id)).await {
+                Ok(_) => Response::Ok,
+                Err(e) => still_offered(&e),
+            }
+        };
+        Ok(self.finish_apart(conn, unsure, work).await)
+    }
+}
+
+fn still_offered(reason: &str) -> Response {
+    err(ErrorCode::Internal, format!("the item was moved to trash, but its SSH key may still be offered ({reason})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::sync::Semaphore;
+
+    use super::one_at_a_time;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_one_key_is_opened_at_a_time_even_if_nobody_waits() {
+        let gate = Arc::new(Semaphore::new(1));
+        let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let work = || {
+            let (running, most) = (Arc::clone(&running), Arc::clone(&most));
+            move || {
+                most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                running.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        // Given up on while its work runs: the next one must still wait.
+        let abandoned = tokio::time::timeout(Duration::from_millis(5), one_at_a_time(&gate, work())).await;
+        assert!(abandoned.is_err());
+        let (a, b) = tokio::join!(one_at_a_time(&gate, work()), one_at_a_time(&gate, work()));
+        assert!(a.is_some() && b.is_some());
+        assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 }

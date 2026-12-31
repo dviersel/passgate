@@ -130,6 +130,17 @@ pub enum Operation {
     },
     /// Read the audit log (reveals item titles).
     ReadAudit,
+    /// Store a private key brought from outside as a new item and offer it.
+    /// Apart from [`Operation::Create`], so that the user is not led to think
+    /// the key is a new one (INV-6).
+    ImportSshKey {
+        /// Vault of the new item.
+        vault: String,
+        /// Title of the new item.
+        title: String,
+        /// Fingerprint of the key.
+        fingerprint: KeyFingerprint,
+    },
     /// Offer an SSH key to ssh and git through the agent.
     OfferSshKey {
         /// The key item (reference without field).
@@ -187,6 +198,7 @@ impl Operation {
             Self::Create { .. }
             | Self::Edit { .. }
             | Self::Delete { .. }
+            | Self::ImportSshKey { .. }
             | Self::OfferSshKey { .. }
             | Self::WithdrawSshKey { .. } => OperationKind::Write,
             Self::Login | Self::Logout | Self::ChangePolicy { .. } | Self::ReadAudit => OperationKind::Admin,
@@ -223,6 +235,7 @@ impl Operation {
             Self::Logout => "log out and wipe local data",
             Self::ChangePolicy { .. } => "change the security policy",
             Self::ReadAudit => "read the audit log",
+            Self::ImportSshKey { .. } => "import ssh key",
             Self::OfferSshKey { .. } => "offer ssh key",
             Self::WithdrawSshKey { .. } => "stop offering ssh key",
             Self::ListSshKeys => "list ssh keys",
@@ -296,6 +309,10 @@ mod tests {
             OperationKind::Write
         );
         assert_eq!(Operation::Delete { target: r("pass://a/b") }.kind(), OperationKind::Write);
+        let fingerprint = KeyFingerprint("SHA256:abc".into());
+        let import = Operation::ImportSshKey { vault: "v".into(), title: "t".into(), fingerprint };
+        assert_eq!((import.kind(), import.grant_class()), (OperationKind::Write, None));
+        assert!(import.scopes().is_empty());
         for op in [
             Operation::Login,
             Operation::Logout,

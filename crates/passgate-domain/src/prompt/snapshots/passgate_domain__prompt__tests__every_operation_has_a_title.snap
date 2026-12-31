@@ -92,3 +92,14 @@ List your SSH keys
 Change SSH unlock time to 28800 seconds
 ⌨ bash · Apple · com.apple.bash · pid 1
 ↳ claude ← zsh ← Terminal
+---
+Import SSH key "github" (Work)
+SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s
+It will be offered to ssh and git
+⌨ bash · Apple · com.apple.bash · pid 1
+↳ claude ← zsh ← Terminal
+---
+Create SSH key "github" (Work)
+It will be offered to ssh and git
+⌨ bash · Apple · com.apple.bash · pid 1
+↳ claude ← zsh ← Terminal

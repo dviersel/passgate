@@ -43,6 +43,9 @@ use crate::ssh::offered::OfferedKeys;
 
 /// Total time budget for one connection (login gets [`LOGIN_TIMEOUT`]).
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(90);
+/// Time an approved SSH key write and its list update may take. They run
+/// apart from the connection, which may give up before they are done.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time budget for a login connection (web login polls up to 10 minutes).
 pub const LOGIN_TIMEOUT: Duration = Duration::from_mins(11);
 /// Time the user has to answer a biometric prompt.
@@ -96,6 +99,13 @@ pub struct Daemon {
     insecure: bool,
     /// Time the user has to answer a prompt; [`APPROVAL_TIMEOUT`] by default.
     pub(crate) approval_timeout: Duration,
+    /// Time budget of a connection; [`CONNECTION_TIMEOUT`] by default.
+    request_timeout: Duration,
+    /// Time budget of an approved SSH key write; [`WRITE_TIMEOUT`] by default.
+    pub(crate) write_timeout: Duration,
+    /// One key is opened at a time: the derivation is slow and cannot be
+    /// cancelled, and prompts need the same blocking threads.
+    pub(crate) derivation: Arc<Semaphore>,
 }
 
 impl Daemon {
@@ -124,6 +134,9 @@ impl Daemon {
             active: AtomicUsize::new(0),
             next_request: AtomicU64::new(1),
             approval_timeout: APPROVAL_TIMEOUT,
+            request_timeout: CONNECTION_TIMEOUT,
+            write_timeout: WRITE_TIMEOUT,
+            derivation: Arc::new(Semaphore::new(1)),
         })
     }
 
@@ -133,6 +146,22 @@ impl Daemon {
     #[must_use]
     pub fn with_approval_timeout(mut self, d: Duration) -> Self {
         self.approval_timeout = d;
+        self
+    }
+
+    /// Sets the time budget of a connection other than a login (default
+    /// [`CONNECTION_TIMEOUT`]).
+    #[must_use]
+    pub fn with_request_timeout(mut self, d: Duration) -> Self {
+        self.request_timeout = d;
+        self
+    }
+
+    /// Sets the time an approved SSH key write may take (default
+    /// [`WRITE_TIMEOUT`]).
+    #[must_use]
+    pub fn with_write_timeout(mut self, d: Duration) -> Self {
+        self.write_timeout = d;
         self
     }
 
@@ -158,7 +187,7 @@ impl Daemon {
     }
 
     /// Handles one connection: identify, read one request, answer, close.
-    pub async fn handle_connection(&self, mut conn: Conn) {
+    pub async fn handle_connection(self: &Arc<Self>, mut conn: Conn) {
         if self.insecure {
             warn!("INSECURE fake backend in use: this daemon protects nothing (insecure-dev build)");
         }
@@ -183,12 +212,12 @@ impl Daemon {
             conn.respond(Response::Error { code: ErrorCode::BadRequest, message: "expected a request".into() }).await;
             return;
         };
-        let budget = if matches!(request, passgate_proto::Request::Login) { LOGIN_TIMEOUT } else { CONNECTION_TIMEOUT };
+        let budget =
+            if matches!(request, passgate_proto::Request::Login) { LOGIN_TIMEOUT } else { self.request_timeout };
         self.active.fetch_add(1, Ordering::SeqCst);
         let work = self.dispatch(request, identity, &mut conn);
-        let response = tokio::time::timeout(budget, work)
-            .await
-            .unwrap_or_else(|_| Response::Error { code: ErrorCode::Denied, message: "request timed out".into() });
+        let done = tokio::time::timeout(budget, work).await;
+        let response = done.unwrap_or_else(|_| conn.timed_out());
         self.active.fetch_sub(1, Ordering::SeqCst);
         // Drop the key (if no grant is alive) before the secret leaves.
         self.after_request().await;

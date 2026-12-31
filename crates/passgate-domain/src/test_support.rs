@@ -92,6 +92,11 @@ pub fn arb_operation() -> impl Strategy<Value = Operation> {
         Just(Operation::Login),
         Just(Operation::Logout),
         Just(Operation::ReadAudit),
+        Just(Operation::ImportSshKey {
+            vault: "a".into(),
+            title: "t".into(),
+            fingerprint: KeyFingerprint("SHA256:abc".into()),
+        }),
         arb_ref().prop_map(|r| Operation::OfferSshKey { target: r.without_field() }),
         arb_ref().prop_map(|r| Operation::WithdrawSshKey { target: r.without_field() }),
         Just(Operation::ListSshKeys),

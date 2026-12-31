@@ -42,7 +42,25 @@ pub struct Harness {
     pub sound: passgate_daemon::RecordingPlayer,
     who: Arc<Mutex<Result<ProcessIdentity, IdentifyError>>>,
     player: Arc<dyn SoundPlayer>,
-    approval_timeout: Duration,
+    budgets: Budgets,
+}
+
+/// The daemon's time limits.
+#[derive(Clone, Copy)]
+pub struct Budgets {
+    pub approval: Duration,
+    pub request: Duration,
+    pub write: Duration,
+}
+
+impl Default for Budgets {
+    fn default() -> Self {
+        Self {
+            approval: passgate_daemon::APPROVAL_TIMEOUT,
+            request: passgate_daemon::CONNECTION_TIMEOUT,
+            write: passgate_daemon::WRITE_TIMEOUT,
+        }
+    }
 }
 
 impl Harness {
@@ -52,11 +70,15 @@ impl Harness {
 
     /// `policy: None` leaves no policy file (simulates deletion).
     pub async fn start_with(policy: Option<Policy>) -> Self {
-        Self::start_with_timeout(policy, passgate_daemon::APPROVAL_TIMEOUT).await
+        Self::start_with_budgets(policy, Budgets::default()).await
     }
 
     /// Like [`Harness::start_with`], with approvals timing out after `d`.
     pub async fn start_with_timeout(policy: Option<Policy>, d: Duration) -> Self {
+        Self::start_with_budgets(policy, Budgets { approval: d, ..Budgets::default() }).await
+    }
+
+    pub async fn start_with_budgets(policy: Option<Policy>, budgets: Budgets) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let backend = FakeBackend::new(&dir.path().join("fake")).unwrap();
         let key = backend.enroll().unwrap();
@@ -71,7 +93,8 @@ impl Harness {
         let player: Arc<dyn SoundPlayer> = Arc::new(sound.clone());
         #[cfg(not(feature = "insecure-dev"))]
         let player: Arc<dyn SoundPlayer> = Arc::new(passgate_daemon::NoSound);
-        let (socket, vault, clock, daemon) = Self::spawn_daemon(dir.path(), &backend, &who, &player, "pgated.sock", d);
+        let (socket, vault, clock, daemon) =
+            Self::spawn_daemon(dir.path(), &backend, &who, &player, "pgated.sock", budgets);
         Self {
             dir,
             socket,
@@ -83,7 +106,7 @@ impl Harness {
             sound,
             who,
             player,
-            approval_timeout: d,
+            budgets,
         }
     }
 
@@ -94,7 +117,7 @@ impl Harness {
         who: &Arc<Mutex<Result<ProcessIdentity, IdentifyError>>>,
         player: &Arc<dyn SoundPlayer>,
         socket_name: &str,
-        approval_timeout: Duration,
+        budgets: Budgets,
     ) -> (PathBuf, Arc<FakeVault>, ManualClock, Arc<Daemon>) {
         let w = Arc::clone(who);
         let key_cell = KeyCell::new();
@@ -109,7 +132,9 @@ impl Harness {
             clock: Arc::new(clock.clone()),
             sound: Arc::clone(player),
         };
-        let daemon = Arc::new(Daemon::new(c, dir, true).unwrap().with_approval_timeout(approval_timeout));
+        let daemon = Daemon::new(c, dir, true).unwrap();
+        let daemon = daemon.with_approval_timeout(budgets.approval).with_request_timeout(budgets.request);
+        let daemon = Arc::new(daemon.with_write_timeout(budgets.write));
         let socket = dir.join(socket_name);
         let listener = UnixListener::bind(&socket).unwrap();
         tokio::spawn(Arc::clone(&daemon).serve(listener));
@@ -121,7 +146,7 @@ impl Harness {
     pub fn restart(&mut self) {
         let name = format!("pgated-{}.sock", self.dir.path().read_dir().unwrap().count());
         let (socket, vault, clock, daemon) =
-            Self::spawn_daemon(self.dir.path(), &self.backend, &self.who, &self.player, &name, self.approval_timeout);
+            Self::spawn_daemon(self.dir.path(), &self.backend, &self.who, &self.player, &name, self.budgets);
         (self.socket, self.vault, self.clock, self.daemon) = (socket, vault, clock, daemon);
     }
 

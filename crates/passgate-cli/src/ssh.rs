@@ -16,11 +16,18 @@ use crate::SshCmd;
 use crate::commands::{call, parse_ref, print_json};
 use crate::exit::Failure;
 
+/// The longest file name suggested for a public key.
+const MAX_FILE_NAME: usize = 64;
 /// The largest private key file read from stdin.
 const MAX_KEY_INPUT: usize = 64 * 1024;
 /// PEM headers of the private key formats older than `OpenSSH`'s.
-const OLD_HEADERS: [&str; 4] =
-    ["BEGIN RSA PRIVATE KEY", "BEGIN EC PRIVATE KEY", "BEGIN PRIVATE KEY", "BEGIN ENCRYPTED PRIVATE KEY"];
+const OLD_HEADERS: [&str; 5] = [
+    "BEGIN RSA PRIVATE KEY",
+    "BEGIN DSA PRIVATE KEY",
+    "BEGIN EC PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "BEGIN ENCRYPTED PRIVATE KEY",
+];
 
 /// `--type` values.
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -66,6 +73,7 @@ fn item_reference(reference: &str) -> Result<passgate_domain::ItemRef, Failure> 
 /// Reads the key file from stdin and, if it is encrypted, asks for the
 /// passphrase. The daemon checks both again.
 fn read_private_key() -> Result<(SecretValue, Option<SecretValue>), Failure> {
+    refuse_terminal(std::io::stdin().is_terminal())?;
     // Sized up front, so that no unzeroized copy is left by reallocation.
     let mut input = Zeroizing::new(Vec::with_capacity(MAX_KEY_INPUT + 1));
     std::io::stdin()
@@ -83,6 +91,17 @@ fn read_private_key() -> Result<(SecretValue, Option<SecretValue>), Failure> {
         Err(e) => return Err(Failure::bad_request(refusal(text, &e))),
     };
     Ok((SecretValue::new(text.to_owned()), passphrase))
+}
+
+/// A key typed or pasted at a terminal would be echoed to the screen.
+fn refuse_terminal(stdin_is_terminal: bool) -> Result<(), Failure> {
+    if stdin_is_terminal {
+        return Err(Failure::usage(
+            "the private key is read from stdin, not typed: use `pgate ssh import … < key-file`, \
+             or `pbpaste | pgate ssh import …`",
+        ));
+    }
+    Ok(())
 }
 
 fn refusal(text: &str, error: &KeyError) -> String {
@@ -148,8 +167,8 @@ fn print_list(json_out: bool, keys: &[SshKeyInfo]) {
 }
 
 /// A file name made from a title: lowercase, with every run of characters
-/// outside `[a-z0-9._-]` as `-`. It holds no path separator and does not
-/// start with a dot or dash.
+/// outside `[a-z0-9._-]` as `-`, at most [`MAX_FILE_NAME`] long. It holds no
+/// path separator and neither starts nor ends with a dot or dash.
 fn file_name(title: &str) -> String {
     let mut name = String::new();
     let mut replaced = false;
@@ -162,19 +181,23 @@ fn file_name(title: &str) -> String {
             replaced = true;
         }
     }
-    let name = name.trim_start_matches(['.', '-']);
+    let edge = ['.', '-'];
+    // All ASCII by now, so the length counts characters.
+    let name = name.trim_start_matches(edge);
+    let name = name[..name.len().min(MAX_FILE_NAME)].trim_end_matches(edge);
     if name.is_empty() { "passgate".to_owned() } else { name.to_owned() }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::file_name;
+    use super::{file_name, refuse_terminal};
 
     #[test]
     fn file_names_from_titles() {
         for (title, name) in [
             ("github", "github"),
-            ("GitHub (work)", "github-work-"),
+            ("GitHub (work)", "github-work"),
+            ("key.-.", "key"),
             ("my.key_2-a", "my.key_2-a"),
             ("a  /  b", "a-b"),
             ("../../etc/passwd", "etc-passwd"),
@@ -187,5 +210,18 @@ mod tests {
         ] {
             assert_eq!(file_name(title), name, "{title:?}");
         }
+        assert_eq!(file_name(&"a".repeat(200)), "a".repeat(64));
+        // Cut before a separator, which must not end up last.
+        assert_eq!(file_name(&format!("{} b", "a".repeat(63))), "a".repeat(63));
+    }
+
+    #[test]
+    fn a_terminal_on_stdin_is_refused_before_reading() {
+        let refused = refuse_terminal(true).unwrap_err();
+        assert_eq!(refused.code, crate::exit::USAGE);
+        for form in ["pgate ssh import … < key-file", "pbpaste | pgate ssh import …"] {
+            assert!(refused.message.contains(form), "{}", refused.message);
+        }
+        refuse_terminal(false).unwrap();
     }
 }

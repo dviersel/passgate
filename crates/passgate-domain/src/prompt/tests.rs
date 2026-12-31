@@ -50,9 +50,34 @@ fn every_operation_has_a_title() {
         Operation::WithdrawSshKey { target: r("pass://Work/github") },
         Operation::ListSshKeys,
         Operation::ChangePolicy { change: PolicyChange::SshUnlock(28_800) },
+        import_key("Work", "github"),
+        create_key("Work", "github"),
     ];
     let rendered: Vec<String> = ops.into_iter().map(|op| prompt_for(&request(1, identity(1), op)).render()).collect();
     insta::assert_snapshot!(rendered.join("\n---\n"));
+}
+
+const FINGERPRINT: &str = "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s";
+
+fn import_key(vault: &str, title: &str) -> Operation {
+    let fingerprint = KeyFingerprint(FINGERPRINT.into());
+    Operation::ImportSshKey { vault: vault.into(), title: title.into(), fingerprint }
+}
+
+fn create_key(vault: &str, title: &str) -> Operation {
+    Operation::Create { vault: vault.into(), kind: ItemKind::SshKey, title: title.into(), fields: vec![] }
+}
+
+#[test]
+fn inv6_import_and_create_of_a_key_cannot_be_mistaken_for_each_other() {
+    let long = "x".repeat(300);
+    for (op, verb) in [(import_key(&long, &long), "Import"), (create_key(&long, &long), "Create")] {
+        let p = prompt_for(&request(1, identity(1), op));
+        assert!(p.title.starts_with(&format!("{verb} SSH key \"")), "{}", p.title);
+        assert!(p.body_lines.contains(&"It will be offered to ssh and git".to_owned()), "{:?}", p.body_lines);
+        // Never shortened, whatever the names.
+        assert_eq!(p.body_lines.contains(&FINGERPRINT.to_owned()), verb == "Import", "{:?}", p.body_lines);
+    }
 }
 
 #[test]

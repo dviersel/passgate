@@ -97,7 +97,7 @@ impl Daemon {
     /// Policy in force for deny-before-prompt checks: the verified one, or
     /// the unverified file content (which can only cause a denial or a
     /// prompt, never an allow), or the default.
-    async fn precheck_policy(&self) -> Policy {
+    pub(crate) async fn precheck_policy(&self) -> Policy {
         if let Some(p) = &self.state.lock().await.policy {
             return p.clone();
         }

@@ -109,6 +109,10 @@ pub fn describe_operation(op: &Operation) -> String {
             describe_use(usage),
             describe_tab(tab.as_ref()),
         ],
+        Operation::ImportSshKey { vault, title, fingerprint } => vec![
+            format!("\"{}\" in \"{}\"", escape_for_display(title), escape_for_display(vault)),
+            escape_for_display(&fingerprint.0),
+        ],
         Operation::Create { vault, kind, title, fields } => {
             let mut scope =
                 format!("{} \"{}\" in \"{}\"", kind.as_str(), escape_for_display(title), escape_for_display(vault));
@@ -199,6 +203,13 @@ mod tests {
         let d = describe_operation(&sign(SshUse::OtherSignature { namespace }, None));
         assert!(d.contains(r#"data for "a\u{000A}x"#) && d.ends_with("without a tab"), "{d}");
         assert!(d.chars().count() < 300, "{}", d.len());
+    }
+
+    #[test]
+    fn import_audit_names_the_import_and_the_fingerprint() {
+        let fingerprint = crate::ssh::KeyFingerprint("SHA256:abc".into());
+        let op = Operation::ImportSshKey { vault: "V".into(), title: "a\u{202E}b".into(), fingerprint };
+        assert_eq!(describe_operation(&op), "import ssh key \"a\\u{202E}b\" in \"V\" SHA256:abc");
     }
 
     #[test]
