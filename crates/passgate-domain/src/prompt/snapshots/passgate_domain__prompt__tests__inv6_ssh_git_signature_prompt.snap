@@ -1,0 +1,8 @@
+---
+source: crates/passgate-domain/src/prompt/tests.rs
+expression: "sign_prompt(sign(SshUse::GitSignature, Some(terminal()), 5_400,\nSome(\"claude\"))).render()"
+---
+Use SSH key "github" (Work) to sign a git commit or tag
+In this tab for up to 90 min
+⌨ ssh · Apple · com.apple.ssh · pid 42
+↳ git ← zsh ← claude ← zsh ← Warp

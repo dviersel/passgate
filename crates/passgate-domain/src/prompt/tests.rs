@@ -8,6 +8,7 @@ use super::*;
 use crate::identity::CodeSignature;
 use crate::operation::{ItemKind, MaskedDiff, PolicyChange};
 use crate::sound::SystemSound;
+use crate::ssh::{KeyFingerprint, SshUse, Tab};
 use crate::test_support::*;
 
 #[test]
@@ -44,6 +45,10 @@ fn every_operation_has_a_title() {
         Operation::ChangePolicy { change: PolicyChange::PromptSoundRepeat(15) },
         Operation::ChangePolicy { change: PolicyChange::PromptSoundRepeat(0) },
         Operation::ReadAudit,
+        Operation::OfferSshKey { target: r("pass://Work/github") },
+        Operation::WithdrawSshKey { target: r("pass://Work/github") },
+        Operation::ListSshKeys,
+        Operation::ChangePolicy { change: PolicyChange::SshUnlock(28_800) },
     ];
     let rendered: Vec<String> = ops.into_iter().map(|op| prompt_for(&request(1, identity(1), op)).render()).collect();
     insta::assert_snapshot!(rendered.join("\n---\n"));
@@ -149,6 +154,148 @@ fn vault_and_title_are_escaped() {
     assert_eq!(p.lines().count(), 3);
     let p = prompt_for(&request(1, identity(1), Operation::ListItems { vault: Some("v\u{2028}".into()) })).render();
     assert!(p.contains("\\u{2028}"));
+}
+
+fn ssh_chain(who: &mut ProcessIdentity, names: &[&str]) {
+    who.ancestors =
+        (100u32..).zip(names).map(|(pid, n)| crate::identity::ProcessSummary { pid, name: (*n).into() }).collect();
+}
+
+fn ssh_requester(names: &[&str]) -> ProcessIdentity {
+    let mut who = identity(42);
+    who.executable = PathBuf::from("/usr/bin/ssh");
+    who.code_signature = CodeSignature::Apple { signing_id: "com.apple.ssh".into() };
+    ssh_chain(&mut who, names);
+    who
+}
+
+fn terminal() -> Tab {
+    Tab::Terminal { device: 0x1000_0007, leader_pid: 5, leader_version: 1 }
+}
+
+fn sign(usage: SshUse, tab: Option<Tab>, unlock_secs: u64, program: Option<&str>) -> Operation {
+    Operation::SshSign {
+        title: "github".into(),
+        vault: "Work".into(),
+        fingerprint: KeyFingerprint("SHA256:abc".into()),
+        usage,
+        tab,
+        unlock_secs,
+        program: program.map(str::to_owned),
+    }
+}
+
+fn sign_prompt(op: Operation) -> ApprovalPrompt {
+    prompt_for(&request(1, ssh_requester(&["git", "zsh", "claude", "zsh", "Warp"]), op))
+}
+
+fn git_login() -> SshUse {
+    SshUse::Login { user: "git".into() }
+}
+
+#[test]
+fn inv6_ssh_login_prompt() {
+    insta::assert_snapshot!(sign_prompt(sign(git_login(), Some(terminal()), 28_800, Some("claude"))).render());
+}
+
+#[test]
+fn inv6_ssh_git_signature_prompt() {
+    insta::assert_snapshot!(sign_prompt(sign(SshUse::GitSignature, Some(terminal()), 5_400, Some("claude"))).render());
+}
+
+#[test]
+fn inv6_ssh_other_namespace_prompt() {
+    let usage = SshUse::OtherSignature { namespace: "file".into() };
+    // Never promises an unlock, even when asked to.
+    insta::assert_snapshot!(sign_prompt(sign(usage, Some(terminal()), 28_800, Some("claude"))).render());
+}
+
+#[test]
+fn inv6_ssh_gui_app_prompt() {
+    let tab = Tab::App { pid: 7, pid_version: 1, executable: PathBuf::from("/x"), name: "IntelliJ IDEA".into() };
+    let who = ssh_requester(&["git", "IntelliJ IDEA"]);
+    let op = sign(git_login(), Some(tab), 28_800, Some("IntelliJ IDEA"));
+    insta::assert_snapshot!(prompt_for(&request(1, who, op)).render());
+}
+
+#[test]
+fn inv6_ssh_prompt_without_unlock() {
+    insta::assert_snapshot!(sign_prompt(sign(git_login(), Some(terminal()), 0, Some("claude"))).render());
+    let no_tab = sign_prompt(sign(git_login(), None, 28_800, Some("claude")));
+    assert_eq!(no_tab.body_lines.len(), 2, "{:?}", no_tab.body_lines);
+}
+
+#[test]
+fn ssh_unlock_time_is_worded_in_the_largest_whole_unit() {
+    for (secs, want) in [(86_400, "24 h"), (3_600, "1 h"), (5_400, "90 min"), (60, "1 min"), (90, "90 s")] {
+        let p = sign_prompt(sign(git_login(), Some(terminal()), secs, None));
+        assert_eq!(p.body_lines[0], format!("In this tab for up to {want}"));
+    }
+}
+
+#[test]
+fn inv6_ssh_texts_are_cleaned_and_keep_their_closing_quote() {
+    let long = "x".repeat(200);
+    let op = Operation::SshSign {
+        title: long.clone(),
+        vault: long.clone(),
+        fingerprint: KeyFingerprint("SHA256:abc".into()),
+        usage: SshUse::OtherSignature { namespace: format!("a\"\n\u{202E}{long}") },
+        tab: None,
+        unlock_secs: 0,
+        program: None,
+    };
+    let p = prompt_for(&request(1, identity(1), op));
+    assert!(p.title.chars().count() <= MAX_LINE_CHARS && p.title.ends_with("…\""), "{}", p.title);
+    assert!(p.title.contains("sign data for \"a\\u{0022}"), "{}", p.title);
+    assert!(!p.render().contains('\u{202E}'));
+}
+
+fn chain_of(names: &[&str], program: Option<&str>) -> String {
+    let p = prompt_for(&request(1, ssh_requester(names), sign(git_login(), None, 0, program)));
+    p.body_lines.iter().find(|l| l.starts_with(CHAIN_MARK)).cloned().unwrap_or_default()
+}
+
+#[test]
+fn inv6_program_behind_is_always_shown() {
+    let mut names: Vec<String> = (0..7).map(|i| format!("near{i}")).collect();
+    names.push("claude".into());
+    names.extend((0..7).map(|i| format!("far{i}")));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    assert_eq!(chain_of(&names, Some("claude")), "↳ near0 ← … ← claude ← … ← far6");
+
+    // Even when the backend already left the middle of the chain out.
+    let elided = crate::identity::keep_chain_ends(ssh_requester(&names).ancestors);
+    let mut who = ssh_requester(&[]);
+    who.ancestors = elided;
+    let p = prompt_for(&request(1, who, sign(git_login(), None, 0, Some("claude")))).render();
+    assert!(p.ends_with("↳ near0 ← … ← claude ← … ← far6"), "{p}");
+
+    // At either end it is shown once.
+    let six = ["claude", "b", "c", "d", "e", "f"];
+    assert_eq!(chain_of(&six, Some("claude")), "↳ claude ← … ← f");
+    assert_eq!(chain_of(&six, Some("f")), "↳ claude ← … ← f");
+    assert_eq!(chain_of(&six, Some("b")), "↳ claude ← b ← … ← f");
+    assert_eq!(chain_of(&six, None), "↳ claude ← … ← f");
+
+    // Very long names are shortened; the program is never dropped.
+    let long = |c: &str| c.repeat(200);
+    let (a, prog, z) = (long("a"), long("p"), long("z"));
+    let line = chain_of(&[&a, "b", &prog, "c", &z], Some(&prog));
+    assert!(line.contains("ppp") && line.ends_with('…') && line.chars().count() <= MAX_LINE_CHARS, "{line}");
+    assert_eq!(line.matches(" ← ").count(), 4, "{line}");
+}
+
+#[test]
+fn ssh_chain_shows_all_of_up_to_five_names() {
+    assert_eq!(
+        chain_of(&["git", "zsh", "zsh", "claude", "zsh", "Warp"], Some("claude")),
+        "↳ git ← zsh ← claude ← zsh ← Warp"
+    );
+    // The requester itself being the program adds nothing to the chain.
+    assert_eq!(chain_of(&["zsh", "Warp"], Some("ssh")), "↳ zsh ← Warp");
+    assert_eq!(chain_of(&[], None), "");
+    assert_eq!(chain_of(&[], Some("claude")), "↳ … ← claude");
 }
 
 proptest! {

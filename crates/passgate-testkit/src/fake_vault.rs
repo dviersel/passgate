@@ -196,6 +196,10 @@ impl VaultPort for FakeVault {
 
     async fn create(&self, item: NewItemSpec) -> Result<String, VaultError> {
         let mut s = self.unlocked().await?;
+        let ssh_key = || VaultError::Invalid("use pgate ssh create".into());
+        if item.kind == ItemKind::SshKey {
+            return Err(ssh_key());
+        }
         if item.kind == ItemKind::Login && item.note.is_some() {
             return Err(VaultError::Invalid("a login item takes no note".into()));
         }
@@ -235,6 +239,7 @@ impl VaultPort for FakeVault {
             ItemKind::Login => "login",
             ItemKind::Note => "note",
             ItemKind::Custom => "custom",
+            ItemKind::SshKey => return Err(ssh_key()),
         };
         s.items.push(StoredItem { id: id.clone(), vault: item.vault, title: item.title, kind: kind.into(), fields });
         Ok(id)

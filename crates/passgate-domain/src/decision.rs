@@ -17,6 +17,8 @@ pub enum AllowVia {
     Fresh,
     /// An unexpired grant.
     Grant(GrantId),
+    /// A live SSH unlock of this key for this tab.
+    SshUnlock,
 }
 
 /// Why a request is denied without asking the user.
@@ -65,8 +67,9 @@ pub enum Decision {
 /// * Operations disabled by policy are denied (INV-10).
 /// * List and read requests covered by a live grant of the same requester,
 ///   kind and scope are allowed (INV-4).
-/// * Everything else needs a fresh approval (INV-1). Writes and admin
-///   operations therefore always need one.
+/// * Everything else needs a fresh approval (INV-1). Writes, admin operations
+///   and signatures therefore always need one here; the daemon checks SSH
+///   unlocks before it asks.
 pub fn evaluate(req: &AccessRequest, grants: &GrantSet, policy: &Policy, now: Timestamp) -> Decision {
     match &req.operation {
         Operation::Run { .. } | Operation::Inject { .. } if !policy.allow_run() => {

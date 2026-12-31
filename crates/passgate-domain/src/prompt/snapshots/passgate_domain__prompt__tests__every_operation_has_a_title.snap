@@ -76,3 +76,19 @@ Play prompt sound once
 Read the Passgate audit log
 ⌨ bash · Apple · com.apple.bash · pid 1
 ↳ claude ← zsh ← Terminal
+---
+Offer SSH key "github" (Work) to ssh and git
+⌨ bash · Apple · com.apple.bash · pid 1
+↳ claude ← zsh ← Terminal
+---
+Stop offering SSH key "github" (Work)
+⌨ bash · Apple · com.apple.bash · pid 1
+↳ claude ← zsh ← Terminal
+---
+List your SSH keys
+⌨ bash · Apple · com.apple.bash · pid 1
+↳ claude ← zsh ← Terminal
+---
+Change SSH unlock time to 28800 seconds
+⌨ bash · Apple · com.apple.bash · pid 1
+↳ claude ← zsh ← Terminal

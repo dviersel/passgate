@@ -8,6 +8,7 @@ use super::*;
 use crate::grants::Scope;
 use crate::operation::{ItemKind, MaskedDiff, PolicyChange};
 use crate::policy::Policy;
+use crate::ssh::{KeyFingerprint, SshUse, Tab};
 use crate::test_support::*;
 
 const T0: Timestamp = Timestamp(1_000);
@@ -184,6 +185,60 @@ fn list_grants_are_exact() {
     assert!(!Scope::VaultList.covers(&Scope::ItemList { vault: None }));
 }
 
+fn sign(usage: SshUse) -> Operation {
+    Operation::SshSign {
+        title: "github".into(),
+        vault: "Work".into(),
+        fingerprint: KeyFingerprint("SHA256:abc".into()),
+        usage,
+        tab: Some(Tab::Terminal { device: 1, leader_pid: 2, leader_version: 3 }),
+        unlock_secs: 60,
+        program: None,
+    }
+}
+
+#[test]
+fn inv1_ssh_sign_always_needs_approval_from_evaluate() {
+    let policy = Policy::default();
+    let mut grants = GrantSet::new();
+    approve(&request(1, identity(10), Operation::ListSshKeys), &policy, &mut grants).unwrap();
+    let op = sign(SshUse::GitSignature);
+    assert_eq!((op.kind(), op.grant_class()), (OperationKind::Sign, None));
+    assert!(op.scopes().is_empty());
+    let req = request(2, identity(10), op);
+    assert!(matches!(evaluate(&req, &grants, &policy, T0), Decision::NeedsApproval { .. }));
+    assert_eq!(grant_after_approval(&req, ApprovalTicket::issue(req.id), &policy, T0), None);
+    // Signing is not a write: turning writes off does not stop it.
+    let no_writes = Policy::new(60, true, false).unwrap();
+    assert!(matches!(evaluate(&req, &grants, &no_writes, T0), Decision::NeedsApproval { .. }));
+}
+
+#[test]
+fn inv4_ssh_key_list_has_its_own_scope() {
+    let policy = Policy::default();
+    let mut grants = GrantSet::new();
+    approve(&request(1, identity(10), Operation::ListVaults), &policy, &mut grants);
+    let keys = request(2, identity(10), Operation::ListSshKeys);
+    assert!(matches!(evaluate(&keys, &grants, &policy, T0), Decision::NeedsApproval { .. }));
+    approve(&keys, &policy, &mut grants);
+    assert!(matches!(evaluate(&keys, &grants, &policy, T0), Decision::Allow { .. }));
+}
+
+#[test]
+fn inv10_offer_is_denied_when_writes_are_off() {
+    let policy = Policy::new(60, true, false).unwrap();
+    for op in [
+        Operation::OfferSshKey { target: r("pass://Work/github") },
+        Operation::WithdrawSshKey { target: r("pass://Work/github") },
+    ] {
+        assert_eq!(op.kind(), OperationKind::Write);
+        assert_eq!(
+            evaluate(&request(1, identity(10), op), &GrantSet::new(), &policy, T0),
+            Decision::Deny { reason: DenyReason::WritesDisabled }
+        );
+    }
+}
+
 proptest! {
     #[test]
     fn prop_writes_and_admin_never_match_grants(
@@ -199,7 +254,7 @@ proptest! {
         }
         let req = request(99, who, op);
         let d = evaluate(&req, &grants, &policy, T0.plus(Duration::from_millis(dt)));
-        if matches!(req.operation.kind(), OperationKind::Write | OperationKind::Admin) {
+        if matches!(req.operation.kind(), OperationKind::Write | OperationKind::Admin | OperationKind::Sign) {
             let allowed = matches!(d, Decision::Allow { .. });
             prop_assert!(!allowed);
             prop_assert_eq!(grant_after_approval(&req, ApprovalTicket::issue(req.id), &policy, T0), None);

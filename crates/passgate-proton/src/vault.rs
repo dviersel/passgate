@@ -322,7 +322,9 @@ impl VaultPort for ProtonVault {
     async fn create(&self, item: NewItemSpec) -> Result<String, VaultError> {
         self.check_unlocked()?;
         let NewItemSpec { vault, kind, title, username, url, password, note, fields } = item;
+        let ssh_key = || VaultError::Invalid("use pgate ssh create".into());
         match kind {
+            ItemKind::SshKey => return Err(ssh_key()),
             ItemKind::Login if note.is_some() => return Err(VaultError::Invalid("a login item takes no note".into())),
             ItemKind::Note | ItemKind::Custom if username.is_some() || url.is_some() || password.is_some() => {
                 return Err(VaultError::Invalid("a note or custom item takes no username, url or password".into()));
@@ -370,6 +372,7 @@ impl VaultPort for ProtonVault {
                     };
                     h.client.create_custom(&share_id, payload, None).await
                 }
+                ItemKind::SshKey => return Err(ssh_key()),
             };
             match created {
                 Ok(id) => Ok(id.value().to_owned()),

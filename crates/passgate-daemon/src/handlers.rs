@@ -102,6 +102,7 @@ fn check_kind_fields(n: &NewItem) -> Result<(), Response> {
         ItemKind::Note | ItemKind::Custom if n.username.is_some() || n.url.is_some() || n.password.is_some() => {
             Err(err(ErrorCode::BadRequest, "a note or custom item takes no username, url or password"))
         }
+        ItemKind::SshKey => Err(err(ErrorCode::BadRequest, "use pgate ssh create")),
         _ => Ok(()),
     }
 }
@@ -162,6 +163,7 @@ fn operation_for(req: &Request) -> Result<Operation, Response> {
             let valid = match change {
                 PolicyChange::GrantTtl(s) => Policy::default().with_grant_ttl(*s).map(drop),
                 PolicyChange::PromptSoundRepeat(s) => Policy::default().with_prompt_sound_repeat(*s).map(drop),
+                PolicyChange::SshUnlock(s) => Policy::default().with_ssh_unlock(*s).map(drop),
                 _ => Ok(()),
             };
             if let Err(e) = valid {
@@ -321,6 +323,7 @@ impl Daemon {
             PolicyChange::AllowWrites(b) => Ok(current.clone().with_allow_writes(b)),
             PolicyChange::PromptSound(s) => Ok(current.clone().with_prompt_sound(s)),
             PolicyChange::PromptSoundRepeat(s) => current.clone().with_prompt_sound_repeat(s),
+            PolicyChange::SshUnlock(s) => current.clone().with_ssh_unlock(s),
         };
         let next = match next {
             Ok(p) => p,

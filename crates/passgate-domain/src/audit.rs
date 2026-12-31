@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::decision::{AllowVia, DenyReason};
 use crate::operation::{AccessRequest, Operation};
-use crate::sanitize::escape_for_display;
+use crate::sanitize::{escape_for_display, truncate_chars};
+use crate::ssh::{SshUse, Tab};
 use crate::time::Timestamp;
 
 /// What happened to a request.
@@ -55,6 +56,27 @@ pub struct AuditEvent {
     pub outcome: AuditOutcome,
 }
 
+/// Longest user name or namespace kept in a record; both come from the data
+/// to be signed, which the client chooses freely.
+const SIGNED_TEXT_MAX: usize = 128;
+
+fn describe_use(usage: &SshUse) -> String {
+    let text = |s: &str| truncate_chars(&escape_for_display(s), SIGNED_TEXT_MAX);
+    match usage {
+        SshUse::Login { user } => format!("for login as {}", text(user)),
+        SshUse::GitSignature => "for a git signature".to_owned(),
+        SshUse::OtherSignature { namespace } => format!("for signing data for \"{}\"", text(namespace)),
+    }
+}
+
+fn describe_tab(tab: Option<&Tab>) -> String {
+    match tab {
+        Some(Tab::Terminal { device, .. }) => format!("in ttys {device:#x}"),
+        Some(Tab::App { name, .. }) => format!("in app {}", escape_for_display(name)),
+        None => "without a tab".to_owned(),
+    }
+}
+
 /// Summary of an operation for the audit log: verb plus references.
 pub fn describe_operation(op: &Operation) -> String {
     let scopes: Vec<String> = match op {
@@ -68,7 +90,15 @@ pub fn describe_operation(op: &Operation) -> String {
                 diff.changed_fields.iter().map(|f| escape_for_display(f)).collect::<Vec<_>>().join(",")
             ),
         ],
-        Operation::Delete { target } => vec![target.to_string()],
+        Operation::Delete { target } | Operation::OfferSshKey { target } | Operation::WithdrawSshKey { target } => {
+            vec![target.to_string()]
+        }
+        Operation::SshSign { title, vault, fingerprint, usage, tab, .. } => vec![
+            format!("\"{}\" in \"{}\"", escape_for_display(title), escape_for_display(vault)),
+            escape_for_display(&fingerprint.0),
+            describe_use(usage),
+            describe_tab(tab.as_ref()),
+        ],
         Operation::Create { vault, kind, title, fields } => {
             let mut scope =
                 format!("{} \"{}\" in \"{}\"", kind.as_str(), escape_for_display(title), escape_for_display(vault));
@@ -108,6 +138,32 @@ impl AuditEvent {
 mod tests {
     use super::*;
     use crate::operation::ItemKind;
+    use crate::ssh::KeyFingerprint;
+
+    #[test]
+    fn inv12_ssh_sign_audit_names_key_use_and_tab() {
+        let sign = |usage, tab| Operation::SshSign {
+            title: "github".into(),
+            vault: "Work".into(),
+            fingerprint: KeyFingerprint("SHA256:abc".into()),
+            usage,
+            tab,
+            unlock_secs: 60,
+            program: Some("claude".into()),
+        };
+        let tty = Tab::Terminal { device: 0x1000_0007, leader_pid: 1, leader_version: 1 };
+        assert_eq!(
+            describe_operation(&sign(SshUse::Login { user: "git".into() }, Some(tty))),
+            r#"use ssh key "github" in "Work" SHA256:abc for login as git in ttys 0x10000007"#
+        );
+        let app = Tab::App { pid: 1, pid_version: 1, executable: "/x".into(), name: "IntelliJ IDEA".into() };
+        let d = describe_operation(&sign(SshUse::GitSignature, Some(app)));
+        assert!(d.ends_with("for a git signature in app IntelliJ IDEA"), "{d}");
+        let namespace = format!("a\n{}", "x".repeat(10_000));
+        let d = describe_operation(&sign(SshUse::OtherSignature { namespace }, None));
+        assert!(d.contains(r#"data for "a\u{000A}x"#) && d.ends_with("without a tab"), "{d}");
+        assert!(d.chars().count() < 300, "{}", d.len());
+    }
 
     #[test]
     fn create_audit_records_field_names() {

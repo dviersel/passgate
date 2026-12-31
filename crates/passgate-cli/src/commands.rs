@@ -196,7 +196,7 @@ pub async fn run(cli: Cli) -> Result<(), Failure> {
             let secret = if password_stdin { Some(read_stdin_line()?) } else { None };
             let (password, note) = match kind {
                 ItemKind::Login => (secret, None),
-                ItemKind::Note | ItemKind::Custom => (None, secret),
+                ItemKind::Note | ItemKind::Custom | ItemKind::SshKey => (None, secret),
             };
             let item = NewItem { vault, kind, title, username, url, password, note, fields: vec![] };
             match call(&socket, Request::Create(item)).await? {

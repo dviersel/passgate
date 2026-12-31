@@ -17,10 +17,23 @@ pub const DEFAULT_GRANT_TTL_SECS: u64 = 60;
 pub const MIN_SOUND_REPEAT_SECS: u64 = 5;
 /// Longest prompt sound repeat interval in seconds.
 pub const MAX_SOUND_REPEAT_SECS: u64 = 55;
+/// Default SSH unlock time in seconds (8 h).
+pub const DEFAULT_SSH_UNLOCK_SECS: u64 = 28_800;
+/// Longest SSH unlock time in seconds (24 h).
+pub const MAX_SSH_UNLOCK_SECS: u64 = 86_400;
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if passes a reference")]
 fn is_zero(n: &u64) -> bool {
     *n == 0
+}
+
+fn default_ssh_unlock() -> u64 {
+    DEFAULT_SSH_UNLOCK_SECS
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde skip_serializing_if passes a reference")]
+fn is_default_ssh_unlock(n: &u64) -> bool {
+    *n == DEFAULT_SSH_UNLOCK_SECS
 }
 
 /// Validated policy. Construct with [`Policy::new`] or [`Policy::default`].
@@ -34,6 +47,9 @@ pub struct Policy {
     prompt_sound: Option<SystemSound>,
     #[serde(default, skip_serializing_if = "is_zero")]
     prompt_sound_repeat_secs: u64,
+    // Left out at its default so older files keep their MAC (ADR 0014).
+    #[serde(default = "default_ssh_unlock", skip_serializing_if = "is_default_ssh_unlock")]
+    ssh_unlock_secs: u64,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +62,8 @@ struct RawPolicy {
     prompt_sound: Option<SystemSound>,
     #[serde(default)]
     prompt_sound_repeat_secs: u64,
+    #[serde(default = "default_ssh_unlock")]
+    ssh_unlock_secs: u64,
 }
 
 impl TryFrom<RawPolicy> for Policy {
@@ -53,7 +71,8 @@ impl TryFrom<RawPolicy> for Policy {
     fn try_from(r: RawPolicy) -> Result<Self, Self::Error> {
         Self::new(r.grant_ttl_secs, r.allow_run, r.allow_writes)?
             .with_prompt_sound(r.prompt_sound)
-            .with_prompt_sound_repeat(r.prompt_sound_repeat_secs)
+            .with_prompt_sound_repeat(r.prompt_sound_repeat_secs)?
+            .with_ssh_unlock(r.ssh_unlock_secs)
     }
 }
 
@@ -66,6 +85,9 @@ pub enum PolicyError {
     /// Prompt sound repeat interval outside the allowed range.
     #[error("prompt-sound-repeat must be 0 or between {MIN_SOUND_REPEAT_SECS} and {MAX_SOUND_REPEAT_SECS} seconds")]
     RepeatOutOfRange,
+    /// SSH unlock time above the maximum.
+    #[error("ssh-unlock must be between 0 and {MAX_SSH_UNLOCK_SECS} seconds")]
+    SshUnlockOutOfRange,
 }
 
 impl Default for Policy {
@@ -76,6 +98,7 @@ impl Default for Policy {
             allow_writes: true,
             prompt_sound: None,
             prompt_sound_repeat_secs: 0,
+            ssh_unlock_secs: DEFAULT_SSH_UNLOCK_SECS,
         }
     }
 }
@@ -86,7 +109,7 @@ impl Policy {
         if grant_ttl_secs > MAX_GRANT_TTL_SECS {
             return Err(PolicyError::TtlOutOfRange);
         }
-        Ok(Self { grant_ttl_secs, allow_run, allow_writes, prompt_sound: None, prompt_sound_repeat_secs: 0 })
+        Ok(Self { grant_ttl_secs, allow_run, allow_writes, ..Self::default() })
     }
 
     /// Returns the policy with the grant lifetime set; rejects more than 300 seconds.
@@ -144,6 +167,21 @@ impl Policy {
         self
     }
 
+    /// How long an SSH unlock lasts; zero asks for every signature.
+    pub fn ssh_unlock(&self) -> Duration {
+        Duration::from_secs(self.ssh_unlock_secs)
+    }
+
+    /// Returns the policy with the SSH unlock time set; rejects more than
+    /// 24 hours.
+    pub fn with_ssh_unlock(mut self, secs: u64) -> Result<Self, PolicyError> {
+        if secs > MAX_SSH_UNLOCK_SECS {
+            return Err(PolicyError::SshUnlockOutOfRange);
+        }
+        self.ssh_unlock_secs = secs;
+        Ok(self)
+    }
+
     /// Returns the policy with the repeat interval set; 0 plays once,
     /// otherwise 5 to 55 seconds.
     pub fn with_prompt_sound_repeat(mut self, secs: u64) -> Result<Self, PolicyError> {
@@ -158,6 +196,28 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_policy_file_is_unchanged() {
+        let old = r#"{"grant_ttl_secs":60,"allow_run":true,"allow_writes":true}"#;
+        let p: Policy = serde_json::from_str(old).unwrap();
+        assert_eq!(p.ssh_unlock(), Duration::from_secs(DEFAULT_SSH_UNLOCK_SECS));
+        assert_eq!(serde_json::to_string(&p).unwrap(), old);
+        assert_eq!(serde_json::to_string(&Policy::default()).unwrap(), old);
+    }
+
+    #[test]
+    fn ssh_unlock_bounds() {
+        for ok in [0, DEFAULT_SSH_UNLOCK_SECS, MAX_SSH_UNLOCK_SECS] {
+            let p = Policy::default().with_ssh_unlock(ok).unwrap();
+            assert_eq!(p.ssh_unlock(), Duration::from_secs(ok));
+            assert_eq!(serde_json::from_str::<Policy>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
+        }
+        assert_eq!(MAX_SSH_UNLOCK_SECS, 86_400);
+        assert_eq!(Policy::default().with_ssh_unlock(86_401), Err(PolicyError::SshUnlockOutOfRange));
+        let j = r#"{"grant_ttl_secs":60,"allow_run":true,"allow_writes":true,"ssh_unlock_secs":86401}"#;
+        assert!(serde_json::from_str::<Policy>(j).is_err());
+    }
 
     #[test]
     fn validates_ttl() {
