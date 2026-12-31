@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! The list of offered SSH keys: what the agent can name without Touch ID.
+//!
+//! It is stored through [`KeyGuard`], which only the genuine daemon can read
+//! and write (INV-3), so a prompt names the key the list says it does (INV-6).
+//! It holds public keys and names, never private keys. A list that cannot be
+//! read is an error, never an empty list (INV-11).
+//!
+//! The methods block, like [`KeyGuard`]'s: call them from `spawn_blocking`.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use passgate_backend_api::{KeyError, KeyGuard};
+use passgate_ssh::parse_public;
+use serde::{Deserialize, Serialize};
+
+/// The most keys that can be offered.
+pub const MAX_OFFERED_KEYS: usize = 64;
+/// The version of the stored format.
+const VERSION: u32 = 1;
+
+/// One key the agent offers, and the item its private key is read from.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfferedKey {
+    /// The public key line (`type base64 [comment]`).
+    pub public_key: String,
+    /// The item title, as prompts show it.
+    pub title: String,
+    /// The vault name, as prompts show it.
+    pub vault: String,
+    /// The vault's upstream id.
+    pub vault_id: String,
+    /// The item's upstream id.
+    pub item_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    v: u32,
+    keys: Vec<OfferedKey>,
+}
+
+/// The stored list. Share one instance: changes are only atomic within it.
+pub struct OfferedKeys {
+    guard: Arc<dyn KeyGuard>,
+    /// Held from load to save, so that no change is lost.
+    changing: Mutex<()>,
+}
+
+fn unreadable() -> KeyError {
+    KeyError::Backend("the list of offered SSH keys is unreadable".into())
+}
+
+impl OfferedKeys {
+    /// The list kept by `guard`.
+    pub fn new(guard: Arc<dyn KeyGuard>) -> Self {
+        Self { guard, changing: Mutex::new(()) }
+    }
+
+    /// The offered keys; empty if none were stored since enrolment.
+    pub fn load(&self) -> Result<Vec<OfferedKey>, KeyError> {
+        let Some(data) = self.guard.offered_ssh_keys()? else {
+            return Ok(Vec::new());
+        };
+        let stored: Stored = serde_json::from_slice(&data).map_err(|_| unreadable())?;
+        let valid = stored.v == VERSION
+            && stored.keys.len() <= MAX_OFFERED_KEYS
+            && stored.keys.iter().all(|k| parse_public(&k.public_key).is_ok());
+        if valid { Ok(stored.keys) } else { Err(unreadable()) }
+    }
+
+    /// Adds `key`, or replaces the entry of the same item.
+    pub fn put(&self, key: OfferedKey) -> Result<(), KeyError> {
+        if parse_public(&key.public_key).is_err() {
+            return Err(KeyError::Backend("not a supported SSH public key".into()));
+        }
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = self.load()?;
+        if let Some(at) = keys.iter().position(|k| k.item_id == key.item_id) {
+            keys[at] = key;
+        } else if keys.len() < MAX_OFFERED_KEYS {
+            keys.push(key);
+        } else {
+            return Err(KeyError::Backend(format!("no more than {MAX_OFFERED_KEYS} SSH keys can be offered")));
+        }
+        self.save(keys)
+    }
+
+    /// Removes the entry of `item_id`; `false` if there was none.
+    pub fn remove(&self, item_id: &str) -> Result<bool, KeyError> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = self.load()?;
+        let before = keys.len();
+        keys.retain(|k| k.item_id != item_id);
+        if keys.len() == before {
+            return Ok(false);
+        }
+        self.save(keys)?;
+        Ok(true)
+    }
+
+    /// The entry whose public key has the wire encoding `blob`.
+    pub fn find(&self, blob: &[u8]) -> Result<Option<OfferedKey>, KeyError> {
+        Ok(self.load()?.into_iter().find(|k| parse_public(&k.public_key).is_ok_and(|p| p.blob == blob)))
+    }
+
+    fn save(&self, keys: Vec<OfferedKey>) -> Result<(), KeyError> {
+        let data = serde_json::to_vec(&Stored { v: VERSION, keys })
+            .map_err(|_| KeyError::Backend("cannot encode the list of offered SSH keys".into()))?;
+        self.guard.set_offered_ssh_keys(&data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use passgate_backend_api::{KeyError, KeyGuard, LocalKey, PromptCancel};
+    use passgate_domain::ApprovalPrompt;
+    use passgate_ssh::{SigningKey, parse_public};
+
+    use super::*;
+
+    /// Only the offered-key methods of a key guard. Reading is slow, so that
+    /// unprotected load-change-save cycles overlap.
+    #[derive(Default)]
+    struct Guard {
+        data: Mutex<Option<Vec<u8>>>,
+        broken: bool,
+    }
+
+    impl KeyGuard for Guard {
+        fn is_enrolled(&self) -> bool {
+            true
+        }
+        fn enroll(&self) -> Result<LocalKey, KeyError> {
+            unimplemented!()
+        }
+        fn unlock(&self, _: &ApprovalPrompt, _: &PromptCancel) -> Result<LocalKey, KeyError> {
+            unimplemented!()
+        }
+        fn destroy(&self) -> Result<(), KeyError> {
+            unimplemented!()
+        }
+        fn policy_generation(&self) -> Result<Option<u64>, KeyError> {
+            unimplemented!()
+        }
+        fn set_policy_generation(&self, _: u64) -> Result<(), KeyError> {
+            unimplemented!()
+        }
+        fn offered_ssh_keys(&self) -> Result<Option<Vec<u8>>, KeyError> {
+            if self.broken {
+                return Err(KeyError::Backend("unreadable".into()));
+            }
+            let data = self.data.lock().unwrap().clone();
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(data)
+        }
+        fn set_offered_ssh_keys(&self, data: &[u8]) -> Result<(), KeyError> {
+            *self.data.lock().unwrap() = Some(data.to_vec());
+            Ok(())
+        }
+    }
+
+    fn list() -> (Arc<Guard>, OfferedKeys) {
+        let guard = Arc::new(Guard::default());
+        (Arc::clone(&guard), OfferedKeys::new(guard))
+    }
+
+    fn public_line() -> String {
+        SigningKey::generate_ed25519("laptop").unwrap().public().line
+    }
+
+    fn entry(item: &str, public_key: &str) -> OfferedKey {
+        OfferedKey {
+            public_key: public_key.into(),
+            title: format!("title of {item}"),
+            vault: "Work".into(),
+            vault_id: "share-Work".into(),
+            item_id: item.into(),
+        }
+    }
+
+    #[test]
+    fn nothing_stored_is_an_empty_list() {
+        let (_, keys) = list();
+        assert!(keys.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn put_replaces_same_item() {
+        let (guard, keys) = list();
+        let line = public_line();
+        keys.put(entry("a", &line)).unwrap();
+        keys.put(entry("b", &public_line())).unwrap();
+        let mut renamed = entry("a", &line);
+        renamed.title = "new title".into();
+        keys.put(renamed.clone()).unwrap();
+        let stored = OfferedKeys::new(guard.clone()).load().unwrap();
+        assert_eq!(stored.len(), 2);
+        assert!(stored[0] == renamed);
+        let json = String::from_utf8(guard.data.lock().unwrap().clone().unwrap()).unwrap();
+        assert!(json.starts_with(r#"{"v":1,"keys":[{"#), "{json}");
+    }
+
+    #[test]
+    fn remove_drops_only_that_item() {
+        let (_, keys) = list();
+        keys.put(entry("a", &public_line())).unwrap();
+        keys.put(entry("b", &public_line())).unwrap();
+        assert!(keys.remove("a").unwrap());
+        assert!(!keys.remove("a").unwrap());
+        let left = keys.load().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].item_id, "b");
+    }
+
+    #[test]
+    fn find_by_blob_ignores_comment() {
+        let (_, keys) = list();
+        let line = public_line();
+        keys.put(entry("a", &line)).unwrap();
+        let without_comment = line.rsplit_once(' ').unwrap().0;
+        let asked = parse_public(&format!("{without_comment} another comment")).unwrap();
+        assert_eq!(keys.find(&asked.blob).unwrap().unwrap().item_id, "a");
+        let other = parse_public(&public_line()).unwrap();
+        assert!(keys.find(&other.blob).unwrap().is_none());
+    }
+
+    #[test]
+    fn inv11_corrupt_list_is_an_error() {
+        let line = public_line();
+        let good = format!(r#"{{"public_key":"{line}","title":"t","vault":"v","vault_id":"s","item_id":"i"}}"#);
+        for bad in [
+            String::new(),
+            "not json".into(),
+            "[]".into(),
+            r#"{"keys":[]}"#.into(),
+            r#"{"v":2,"keys":[]}"#.into(),
+            r#"{"v":1,"keys":[],"extra":1}"#.into(),
+            format!(r#"{{"v":1,"keys":[{}]}}"#, good.replace(r#""title":"t""#, r#""title":"t","extra":1"#)),
+            format!(r#"{{"v":1,"keys":[{}]}}"#, good.replace(&line, "not a key")),
+            format!(r#"{{"v":1,"keys":[{}]}}"#, vec![good.clone(); MAX_OFFERED_KEYS + 1].join(",")),
+        ] {
+            let (guard, keys) = list();
+            guard.set_offered_ssh_keys(bad.as_bytes()).unwrap();
+            assert!(keys.load().is_err(), "{bad}");
+            assert!(keys.find(b"blob").is_err(), "{bad}");
+            // A change must not replace a list that cannot be read.
+            assert!(keys.put(entry("a", &line)).is_err(), "{bad}");
+            assert!(keys.remove("i").is_err(), "{bad}");
+            assert!(guard.data.lock().unwrap().as_deref() == Some(bad.as_bytes()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn inv11_unreadable_guard_is_an_error() {
+        let keys = OfferedKeys::new(Arc::new(Guard { broken: true, ..Guard::default() }));
+        assert!(keys.load().is_err());
+        assert!(keys.put(entry("a", &public_line())).is_err());
+    }
+
+    #[test]
+    fn refuses_a_public_key_that_could_not_be_read_back() {
+        let (guard, keys) = list();
+        assert!(keys.put(entry("a", "not a key")).is_err());
+        assert!(guard.data.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn refuses_more_than_64_keys() {
+        let (_, keys) = list();
+        let line = public_line();
+        for n in 0..MAX_OFFERED_KEYS {
+            keys.put(entry(&n.to_string(), &line)).unwrap();
+        }
+        assert!(keys.put(entry("one-too-many", &line)).is_err());
+        // Replacing is still possible when the list is full.
+        keys.put(entry("0", &line)).unwrap();
+        assert_eq!(keys.load().unwrap().len(), MAX_OFFERED_KEYS);
+    }
+
+    #[test]
+    fn simultaneous_changes_are_not_lost() {
+        let (_, keys) = list();
+        let line = public_line();
+        std::thread::scope(|s| {
+            for n in 0..8 {
+                let (keys, line) = (&keys, &line);
+                s.spawn(move || keys.put(entry(&n.to_string(), line)).unwrap());
+            }
+        });
+        assert_eq!(keys.load().unwrap().len(), 8);
+    }
+}

@@ -3616,6 +3616,7 @@ dependencies = [
  "passgate-domain",
  "passgate-proto",
  "passgate-proton",
+ "passgate-ssh",
  "passgate-testkit",
  "rustix 1.1.6",
  "serde",
@@ -3695,6 +3696,7 @@ dependencies = [
  "passgate-backend-api",
  "passgate-domain",
  "passgate-proto",
+ "ssh-key",
  "tokio",
 ]
 

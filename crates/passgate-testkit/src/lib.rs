@@ -5,5 +5,5 @@ pub mod canary;
 pub mod contract;
 pub mod fake_vault;
 
-pub use canary::{CANARIES, assert_no_canary};
+pub use canary::{CANARIES, all_canaries, assert_no_canary};
 pub use fake_vault::FakeVault;

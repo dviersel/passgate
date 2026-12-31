@@ -13,6 +13,7 @@ pub mod conn;
 pub mod handlers;
 pub mod policy_store;
 mod sound;
+pub mod ssh;
 pub mod store;
 
 #[cfg(target_os = "macos")]

@@ -8,15 +8,16 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use pass::auth::{Authenticator, ClientConfig, TokioContext, TokioExecutor, TokioOs, TokioRuntime};
 use pass::custom::{CustomFieldContentPayload, CustomFieldPayload, CustomItemCreatePayload};
-use pass::domain::{ExtraFieldKind, Item as UpstreamItem, LocalKeyProvider, Vault, update_field_with_kind};
+use pass::domain::{ExtraFieldKind, Item as UpstreamItem, LocalKeyProvider, ShareId, Vault, update_field_with_kind};
 use pass::login::LoginItemCreatePayload;
 use pass::note::NoteItemCreatePayload;
+use pass::ssh_key::SshKeyItemCreatePayload;
 use pass::{FirstTimeSetupKey, PassClient, PassSessionStore, SessionStorage};
 use passgate_backend_api::{Item, KeyCell, LoginUi, NewItemSpec, VaultError, VaultPort, VaultStatus};
 use passgate_domain::ItemKind;
 use passgate_domain::naming::UPSTREAM_APP_NAME;
 use passgate_domain::refs::ItemRef;
-use passgate_proto::{FieldChange, ItemSummary, VaultInfo};
+use passgate_proto::{FieldChange, ItemSummary, SecretValue, VaultInfo};
 use tokio::sync::Mutex;
 
 use crate::error::upstream;
@@ -186,6 +187,20 @@ impl ProtonVault {
         Ok((vault, item))
     }
 
+    /// The share of the vault `selector`, refusing when it already has an
+    /// active item titled `title`.
+    async fn share_for_new_item(&self, h: &Handles, selector: &str, title: &str) -> Result<ShareId, VaultError> {
+        let vaults = self.vaults(h).await?;
+        let target = select_vault(&vaults, selector)?;
+        if self.items(h, target).await?.iter().any(|i| is_active(i) && i.content.title == title) {
+            return Err(VaultError::Invalid(format!(
+                "an item titled \"{title}\" already exists in \"{}\"",
+                target.content.name
+            )));
+        }
+        Ok(target.share_id.clone())
+    }
+
     /// Runs `op` with fresh handles (upstream cache cleared) and flushes the
     /// session store afterwards (token refreshes).
     async fn run<T>(&self, op: impl AsyncFnOnce(&Self, &Handles) -> Result<T, VaultError>) -> Result<T, VaultError> {
@@ -332,15 +347,7 @@ impl VaultPort for ProtonVault {
             _ => {}
         }
         self.run(async |me, h| {
-            let vaults = me.vaults(h).await?;
-            let target = select_vault(&vaults, &vault)?;
-            let share_id = target.share_id.clone();
-            if me.items(h, target).await?.iter().any(|i| is_active(i) && i.content.title == title) {
-                return Err(VaultError::Invalid(format!(
-                    "an item titled \"{title}\" already exists in \"{}\"",
-                    target.content.name
-                )));
-            }
+            let share_id = me.share_for_new_item(h, &vault, &title).await?;
             let extra_fields = hidden_extra_fields(&fields);
             let created = match kind {
                 ItemKind::Login => {
@@ -375,6 +382,30 @@ impl VaultPort for ProtonVault {
                 ItemKind::SshKey => return Err(ssh_key()),
             };
             match created {
+                Ok(id) => Ok(id.value().to_owned()),
+                Err(e) => Err(me.fail("creating the item", &e).await),
+            }
+        })
+        .await
+    }
+
+    /// `create_ssh_key` without a passphrase.
+    async fn create_ssh_key(
+        &self,
+        vault: &str,
+        title: &str,
+        private_key: SecretValue,
+        public_key: &str,
+    ) -> Result<String, VaultError> {
+        self.run(async |me, h| {
+            let share_id = me.share_for_new_item(h, vault, title).await?;
+            let payload = SshKeyItemCreatePayload {
+                title: title.to_owned(),
+                private_key: private_key.expose().to_owned(),
+                public_key: public_key.to_owned(),
+                passphrase: None,
+            };
+            match h.client.create_ssh_key(&share_id, payload, None).await {
                 Ok(id) => Ok(id.value().to_owned()),
                 Err(e) => Err(me.fail("creating the item", &e).await),
             }

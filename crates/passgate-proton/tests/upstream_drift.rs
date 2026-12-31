@@ -20,6 +20,7 @@ use pass::domain::{
 use pass::login::LoginItemCreatePayload;
 use pass::note::NoteItemCreatePayload;
 use pass::pgp::{NativePgpCrypto, ProtonAccountCrypto};
+use pass::ssh_key::SshKeyItemCreatePayload;
 use pass::{
     AnyhowErrorExt, AuthEventHandler, ClientFeatures, CredentialProvider, FirstTimeSetupKey, OrganizationInfo,
     PassClient, PassSessionStore, SessionInvalidatedError, SessionStorage,
@@ -51,6 +52,13 @@ async fn client_surface(c: &PassClient<TokioContext>, share: &ShareId, id: &Item
     let _: ItemId = c.create_login(share, login, None).await?;
     let note = NoteItemCreatePayload { title: String::new(), note: None, extra_fields: Vec::new() };
     let _: ItemId = c.create_note(share, note, None).await?;
+    let ssh_key = SshKeyItemCreatePayload {
+        title: String::new(),
+        private_key: String::new(),
+        public_key: String::new(),
+        passphrase: None,
+    };
+    let _: ItemId = c.create_ssh_key(share, ssh_key, None).await?;
     Ok(())
 }
 

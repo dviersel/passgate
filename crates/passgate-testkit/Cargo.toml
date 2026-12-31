@@ -13,6 +13,7 @@ passgate-domain.workspace = true
 passgate-proto.workspace = true
 passgate-backend-api.workspace = true
 async-trait.workspace = true
+ssh-key.workspace = true
 tokio = { workspace = true, features = ["sync", "macros", "rt"] }
 
 [lints]
