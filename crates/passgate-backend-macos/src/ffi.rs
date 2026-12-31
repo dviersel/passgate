@@ -7,6 +7,7 @@ use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 use objc2_core_foundation::{CFBoolean, CFData, CFDictionary, CFError, CFNumber, CFRetained, CFString, CFType};
 use objc2_security::SecKeyAlgorithm;
@@ -100,6 +101,13 @@ pub(crate) struct UniqIdentifierInfo {
     reserved3: u64,
 }
 
+impl UniqIdentifierInfo {
+    /// The pidversion, unless the kernel reported none.
+    pub(crate) fn pid_version(&self) -> Option<u64> {
+        u64::try_from(self.id_version).ok().filter(|v| *v != 0)
+    }
+}
+
 const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
 
 fn proc_pidinfo_into<T: Copy>(pid: i32, flavor: libc::c_int, out: &mut T) -> io::Result<()> {
@@ -139,6 +147,102 @@ pub(crate) fn short_info(pid: i32) -> io::Result<(i32, String)> {
     let comm: Vec<u8> = info.pbsi_comm.iter().take_while(|c| **c != 0).map(|c| c.to_ne_bytes()[0]).collect();
     let parent = i32::try_from(info.pbsi_ppid).map_err(io::Error::other)?;
     Ok((parent, String::from_utf8_lossy(&comm).into_owned()))
+}
+
+/// The controlling terminal of a process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Terminal {
+    /// Device number.
+    pub device: u32,
+    /// Pid of the leader of the process's session.
+    pub leader: i32,
+}
+
+/// The controlling terminal of `pid`, or `None` if it has none. Fails with
+/// `EPERM` for processes of another user.
+pub(crate) fn terminal_of(pid: i32) -> io::Result<Option<Terminal>> {
+    /// `NODEV` from `<sys/types.h>`.
+    const NO_DEVICE: u32 = u32::MAX;
+    #[allow(unsafe_code)]
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and char
+    // arrays, for which the all-zero bit pattern is valid.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    proc_pidinfo_into(pid, libc::PROC_PIDTBSDINFO, &mut info)?;
+    if info.e_tdev == NO_DEVICE {
+        return Ok(None);
+    }
+    Ok(Some(Terminal { device: info.e_tdev, leader: session_of(pid)? }))
+}
+
+/// Pid of the session leader of `pid` (allowed for processes of any user).
+pub(crate) fn session_of(pid: i32) -> io::Result<i32> {
+    #[allow(unsafe_code)]
+    // SAFETY: getsid(2) takes a plain integer and has no preconditions.
+    let leader = unsafe { libc::getsid(pid) };
+    if leader < 0 { Err(io::Error::last_os_error()) } else { Ok(leader) }
+}
+
+/// Processes of any user whose controlling terminal is `device`.
+pub(crate) fn pids_on_terminal(device: u32) -> io::Result<Vec<i32>> {
+    /// From `<sys/proc_info.h>`; not exported by `libc`.
+    const PROC_TTY_ONLY: u32 = 3;
+    #[allow(unsafe_code)]
+    // SAFETY: a null buffer of size 0 asks for the size needed.
+    let needed = unsafe { libc::proc_listpids(PROC_TTY_ONLY, device, std::ptr::null_mut(), 0) };
+    let needed = usize::try_from(needed).map_err(io::Error::other)?;
+    if needed == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // The size is an estimate from the number of all processes, with room to
+    // spare.
+    let mut pids = vec![0i32; needed.div_ceil(size_of::<i32>())];
+    let size = libc::c_int::try_from(size_of_val(pids.as_slice())).map_err(io::Error::other)?;
+    #[allow(unsafe_code)]
+    // SAFETY: `pids` is a live buffer of `size` bytes; the kernel writes at
+    // most that many and returns the number of bytes written.
+    let written = unsafe { libc::proc_listpids(PROC_TTY_ONLY, device, pids.as_mut_ptr().cast(), size) };
+    pids.truncate(usize::try_from(written).map_err(io::Error::other)? / size_of::<i32>());
+    Ok(pids)
+}
+
+/// Reads one of the system clocks.
+pub(crate) fn clock(id: libc::clockid_t) -> io::Result<Duration> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    #[allow(unsafe_code)]
+    // SAFETY: `time` is a valid out pointer for the duration of the call.
+    let rc = unsafe { libc::clock_gettime(id, &raw mut time) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let secs = u64::try_from(time.tv_sec).map_err(io::Error::other)?;
+    Ok(Duration::new(secs, u32::try_from(time.tv_nsec).map_err(io::Error::other)?))
+}
+
+#[allow(unsafe_code)]
+// SAFETY: the function takes no arguments and has no preconditions, so
+// declaring it `safe` is sound. The signature matches
+// <CoreGraphics/CGSession.h>; a null result is `None`.
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    safe fn CGSessionCopyCurrentDictionary() -> Option<NonNull<CFDictionary>>;
+}
+
+/// Whether the screen of this login session is locked, or `None` if that
+/// cannot be determined (no GUI session, or an unexpected answer).
+pub(crate) fn screen_locked() -> Option<bool> {
+    let session = CGSessionCopyCurrentDictionary()?;
+    #[allow(unsafe_code)]
+    // SAFETY: "Copy" function, +1 retain count taken over exactly once.
+    let session = unsafe { CFRetained::from_raw(session) };
+    #[allow(unsafe_code)]
+    // SAFETY: as in `dict_string`: the session dictionary has CFString keys
+    // and CFType values; the value type is checked with a downcast below.
+    let session: &CFDictionary<CFString, CFType> = unsafe { session.cast_unchecked() };
+    // The key is only there while the screen is locked.
+    match session.get(&CFString::from_static_str("CGSSessionScreenIsLocked")) {
+        None => Some(false),
+        Some(value) => value.downcast::<CFBoolean>().ok().map(|locked| locked.as_bool()),
+    }
 }
 
 /// Absolute executable path of `pid` (`proc_pidpath`).

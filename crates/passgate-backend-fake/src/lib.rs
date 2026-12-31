@@ -13,6 +13,7 @@
 
 mod keyguard;
 mod peer;
+mod session;
 
 use std::collections::VecDeque;
 use std::fs;
@@ -26,6 +27,7 @@ pub use passgate_backend_api::conformance::UserAction;
 use passgate_backend_api::{ApprovalBackend, ApprovalError, PromptCancel};
 use passgate_domain::ApprovalPrompt;
 pub use peer::{FakeDaemonVerifier, FakePeerIdentifier};
+pub use session::FakeSession;
 
 /// Control file deciding the fake user's answer when the queue is empty.
 pub const APPROVAL_CONTROL_FILE: &str = "fake-approval";

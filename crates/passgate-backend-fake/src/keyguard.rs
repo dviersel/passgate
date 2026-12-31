@@ -14,6 +14,8 @@ const ENCLAVE_FILE: &str = "fake-enclave.key";
 const WRAPPED_FILE: &str = "local.key.wrapped";
 /// Stands in for the macOS keychain item holding the policy generation.
 const GENERATION_FILE: &str = "fake-policy.generation";
+/// Stands in for the macOS keychain item holding the offered SSH keys.
+const SSH_KEYS_FILE: &str = "fake-ssh.keys";
 
 impl FakeBackend {
     fn enclave_key(&self) -> Option<Zeroizing<Vec<u8>>> {
@@ -42,7 +44,9 @@ impl KeyGuard for FakeBackend {
             .map_err(|e| KeyError::Backend(e.to_string()))?;
         let mut blob = nonce.to_vec();
         blob.extend_from_slice(&ct);
-        remove_if_exists(&self.dir.join(GENERATION_FILE))?;
+        for f in [GENERATION_FILE, SSH_KEYS_FILE] {
+            remove_if_exists(&self.dir.join(f))?;
+        }
         fs::write(self.dir.join(ENCLAVE_FILE), enclave.as_slice()).map_err(|e| KeyError::Backend(e.to_string()))?;
         fs::write(self.wrapped_path(), blob).map_err(|e| KeyError::Backend(e.to_string()))?;
         Ok(local)
@@ -70,7 +74,7 @@ impl KeyGuard for FakeBackend {
     }
 
     fn destroy(&self) -> Result<(), KeyError> {
-        for f in [ENCLAVE_FILE, WRAPPED_FILE, GENERATION_FILE] {
+        for f in [ENCLAVE_FILE, WRAPPED_FILE, GENERATION_FILE, SSH_KEYS_FILE] {
             remove_if_exists(&self.dir.join(f))?;
         }
         Ok(())
@@ -86,6 +90,18 @@ impl KeyGuard for FakeBackend {
 
     fn set_policy_generation(&self, generation: u64) -> Result<(), KeyError> {
         fs::write(self.dir.join(GENERATION_FILE), generation.to_string()).map_err(|e| KeyError::Backend(e.to_string()))
+    }
+
+    fn offered_ssh_keys(&self) -> Result<Option<Vec<u8>>, KeyError> {
+        match fs::read(self.dir.join(SSH_KEYS_FILE)) {
+            Ok(data) => Ok(Some(data)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(KeyError::Backend(e.to_string())),
+        }
+    }
+
+    fn set_offered_ssh_keys(&self, data: &[u8]) -> Result<(), KeyError> {
+        fs::write(self.dir.join(SSH_KEYS_FILE), data).map_err(|e| KeyError::Backend(e.to_string()))
     }
 }
 

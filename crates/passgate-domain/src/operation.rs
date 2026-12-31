@@ -156,7 +156,9 @@ pub enum Operation {
         tab: Option<Tab>,
         /// Unlock time the prompt promises; zero when no unlock will follow.
         unlock_secs: u64,
-        /// The program behind the request (see [`crate::ssh::program_behind`]).
+        /// The program behind the request: [`crate::ssh::program_behind`] over
+        /// the client and its full ancestor chain, without pid 1, computed
+        /// before the chain is shortened for display.
         program: Option<String>,
     },
 }

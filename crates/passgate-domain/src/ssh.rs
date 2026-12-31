@@ -35,7 +35,8 @@ pub enum Tab {
         pid_version: u64,
         /// Executable path.
         executable: PathBuf,
-        /// Application name (display only).
+        /// Application name, shown in prompts. Like every other field it takes
+        /// part in equality, so an unlock only covers the same name.
         name: String,
     },
 }

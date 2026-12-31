@@ -174,6 +174,27 @@ pub fn policy_generation_is_kept_and_reset<H: Harness>(h: &H) {
     assert_eq!(b.policy_generation(), Ok(None));
 }
 
+/// INV-3: the list of offered SSH keys starts empty, keeps the exact bytes
+/// that were stored, and is cleared by re-enrolment and by destroy.
+pub fn offered_ssh_keys_are_kept_and_reset<H: Harness>(h: &H) {
+    let b = h.fresh();
+    assert_eq!(b.offered_ssh_keys(), Ok(None));
+    b.enroll().expect("enroll");
+    assert_eq!(b.offered_ssh_keys(), Ok(None));
+    let first = [0u8, 255, 10, 13, 0];
+    b.set_offered_ssh_keys(&first).expect("set");
+    assert_eq!(b.offered_ssh_keys(), Ok(Some(first.to_vec())));
+    let longer = vec![7u8; 4096];
+    b.set_offered_ssh_keys(&longer).expect("replace");
+    assert_eq!(b.offered_ssh_keys(), Ok(Some(longer)));
+    assert_eq!(b.policy_generation(), Ok(None), "stored apart from the policy generation");
+    b.enroll().expect("re-enroll");
+    assert_eq!(b.offered_ssh_keys(), Ok(None));
+    b.set_offered_ssh_keys(&first).expect("set again");
+    b.destroy().expect("destroy");
+    assert_eq!(b.offered_ssh_keys(), Ok(None));
+}
+
 /// Runs every automated check.
 pub fn run_all<H: Harness>(h: &H) {
     denies_when_user_cancels(h);
@@ -186,4 +207,5 @@ pub fn run_all<H: Harness>(h: &H) {
     foreign_wrapped_key_is_rejected(h);
     destroy_and_reenroll(h);
     policy_generation_is_kept_and_reset(h);
+    offered_ssh_keys_are_kept_and_reset(h);
 }
