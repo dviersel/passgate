@@ -112,6 +112,7 @@ impl Binds {
 impl Daemon {
     /// Serves the SSH agent socket forever.
     pub async fn serve_agent(self: Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
+        self.sockets.agent.watch(&listener);
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
             let stream = conn::accept(&listener).await?;

@@ -926,6 +926,87 @@ async fn no_prompt_while_the_screen_is_locked() {
     assert_eq!(audit(&h).await.iter().filter(|l| l.contains("ScreenLocked")).count(), 2);
 }
 
+/// Moves the socket at `path` aside, as a relay would, and returns where to.
+fn move_aside(path: &Path) -> PathBuf {
+    let aside = path.with_file_name("aside.sock");
+    std::fs::rename(path, &aside).unwrap();
+    aside
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inv8_replaced_agent_socket_gets_no_prompt_and_no_signature() {
+    let (mut h, key) = unlocked().await;
+    let path = h.agent_socket.clone();
+    h.agent_socket = move_aside(&path);
+    let relay = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    // What the relay passes on, from a tab of its own and from the owner's.
+    h.user(UserAction::Approve);
+    h.in_tab(Some(tab(2)));
+    assert_refused(&h, &key, &login(&key, "relayed"), "another tab").await;
+    h.in_tab(Some(tab(1)));
+    assert_refused(&h, &key, &login(&key, "relayed"), "the unlock ended").await;
+    // Putting the socket back changes nothing: the relay may be connected.
+    drop(relay);
+    std::fs::rename(&h.agent_socket, &path).unwrap();
+    h.agent_socket = path;
+    assert_refused(&h, &key, &login(&key, "relayed"), "until a restart").await;
+    let refused = |l: &&String| l.contains("AgentSocketReplaced") && l.contains(r#"login as "relayed""#);
+    assert_eq!(audit(&h).await.iter().filter(refused).count(), 3);
+    h.restart();
+    assert_prompts(&h, &key, "a restart recovers").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inv8_housekeeping_notices_a_missing_agent_socket() {
+    let (h, key) = unlocked().await;
+    let connected = connect(&h).await;
+    let aside = move_aside(&h.agent_socket);
+    h.daemon.housekeeping().await;
+    std::fs::rename(aside, &h.agent_socket).unwrap();
+    let Response::SshKeys(listed) = approved(&h, Request::SshList).await else { panic!() };
+    assert!(!listed[0].unlocked_here, "the unlock ended");
+    let before = h.prompts();
+    assert_eq!(ask(connected, &key, &login(&key, "git")).await, None);
+    assert_eq!(h.prompts(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inv8_no_signature_when_the_agent_socket_is_replaced_during_the_approval() {
+    let (h, key) = with_key().await;
+    let replace = || async { drop(move_aside(&h.agent_socket)) };
+    assert!(!during_the_read(&h, &key, replace).await);
+    assert!(audit(&h).await.iter().any(|l| l.contains("AgentSocketReplaced")));
+}
+
+#[cfg(feature = "insecure-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn inv8_queued_prompt_is_not_shown_once_the_agent_socket_is_replaced() {
+    let (h, key) = with_key().await;
+    let h = std::sync::Arc::new(h);
+    h.backend.wait_for_answers();
+    let before = h.prompts();
+    let first = tokio::spawn({
+        let h = std::sync::Arc::clone(&h);
+        async move { h.call(get("pass://Test/Github/username")).await }
+    });
+    until("the first prompt", || h.prompts() == before + 1).await;
+    let queued = start_sign(&h, &key, &login(&key, "git")).await;
+    until("queued", || h.daemon.ssh_waiting() == 1).await;
+    move_aside(&h.agent_socket);
+    h.user(UserAction::Cancel);
+    assert!(is_denied(&first.await.unwrap()));
+    assert_eq!(queued.await.unwrap(), None);
+    assert_eq!(h.prompts(), before + 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replaced_main_socket_does_not_stop_the_agent() {
+    let (mut h, key) = unlocked().await;
+    h.socket = move_aside(&h.socket);
+    h.daemon.housekeeping().await;
+    assert_covered(&h, &key, "`pgate` verifies the daemon itself").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_prompt_while_not_logged_in_to_proton() {
     let (h, key) = unlocked().await;

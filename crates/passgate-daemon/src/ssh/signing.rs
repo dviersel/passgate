@@ -191,7 +191,8 @@ impl Daemon {
     /// Looks at the login session and ends every unlock that is due: all of
     /// them if the screen is locked, the machine slept or the state is
     /// unknown (INV-11), else those that expired or whose tab is gone.
-    /// Forgets the private keys that no unlock needs any more.
+    /// Forgets the private keys that no unlock needs any more. Also ends all
+    /// unlocks when the agent socket was replaced.
     pub(crate) async fn end_stale_unlocks(&self) {
         self.look_at_session(None).await;
     }
@@ -199,6 +200,7 @@ impl Daemon {
     /// [`Self::end_stale_unlocks`]; also tells whether `tab` still exists,
     /// `false` when unsure.
     async fn look_at_session(&self, tab: Option<&Tab>) -> bool {
+        self.check_sockets().await;
         let mut hangs = self.session_look.lock().await;
         let mut tabs: BTreeSet<Tab> = self.state.lock().await.ssh.unlocks.tabs().cloned().collect();
         tabs.extend(tab.cloned());
@@ -227,6 +229,29 @@ impl Daemon {
         let (seen, gone) = looked.unwrap_or_default();
         self.state.lock().await.ssh.observe(seen, &gone, self.c.clock.mono());
         alive
+    }
+
+    /// Looks whether the sockets are still the ones that were bound. If the
+    /// agent socket is not, all unlocks end and nothing is signed until a
+    /// restart: honest clients cannot reach the daemon any more, and whoever
+    /// still does may be relaying for the owner (INV-8).
+    async fn check_sockets(&self) {
+        let sockets = Arc::clone(&self.sockets);
+        let look = move || (sockets.agent.newly_replaced(), sockets.main.newly_replaced());
+        let (agent, main) = tokio::task::spawn_blocking(look)
+            .await
+            // Unknown counts as replaced (INV-11).
+            .unwrap_or_else(|_| (self.sockets.agent.mark_replaced(), false));
+        if agent {
+            self.end_all_unlocks().await;
+            warn!(
+                "the SSH agent socket was removed or replaced, maybe by a program that relays requests; \
+                 no SSH signatures until Passgate restarts"
+            );
+        }
+        if main {
+            warn!("the main socket was removed or replaced; pgate cannot connect until Passgate restarts");
+        }
     }
 
     /// Ends all unlocks and forgets their private keys.
@@ -360,7 +385,9 @@ impl Daemon {
                 let recorded = st.pending_audit.len() < self.audit_buffer;
                 let covered =
                     recorded && st.ssh.unlocks.covers(&fingerprint, client.tab.as_ref(), &usage, self.c.clock.mono());
-                if st.ssh.session.is_some_and(|s| s.locked) {
+                if self.sockets.agent.is_replaced() {
+                    Next::Refuse(DenyReason::AgentSocketReplaced)
+                } else if st.ssh.session.is_some_and(|s| s.locked) {
                     Next::Refuse(DenyReason::ScreenLocked)
                 } else if let Some(key) = st.ssh.keys.get(&fingerprint).filter(|_| covered) {
                     // Under the lock: once an unlock was ended, nothing is
@@ -544,7 +571,8 @@ impl Daemon {
 
     /// Signs with the approved `key` and stores the unlock, unless something
     /// that ends it happened since the request. Refuses if the key stopped
-    /// being offered, a logout was approved or everyone left meanwhile.
+    /// being offered, a logout was approved, the agent socket was replaced or
+    /// everyone left meanwhile.
     async fn unlock_and_sign(
         &self,
         job: &Job,
@@ -561,7 +589,7 @@ impl Daemon {
                 Ok(_) => return refused(DenyReason::SshKeyUnavailable),
                 Err(_) => return refused(DenyReason::InternalError),
             }
-            // Notices a lock or sleep that nobody looked at yet.
+            // Notices a lock, sleep or replaced socket that nobody looked at yet.
             let alive = self.look_at_session(job.tab.as_ref()).await;
             let tab = job.tab.clone().filter(|_| alive);
             let mut st = self.state.lock().await;
@@ -569,6 +597,9 @@ impl Daemon {
             // counted since, look at the list again.
             if st.ssh.withdrawals != withdrawals {
                 continue;
+            }
+            if self.sockets.agent.is_replaced() {
+                return refused(DenyReason::AgentSocketReplaced);
             }
             if self.offered.clears() != job.clears {
                 return refused(DenyReason::SshKeyUnavailable);

@@ -12,6 +12,7 @@ pub mod clock;
 pub mod conn;
 pub mod handlers;
 pub mod policy_store;
+mod sockets;
 mod sound;
 pub mod ssh;
 pub mod store;
@@ -39,6 +40,7 @@ use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::conn::{Conn, REQUEST_READ_TIMEOUT};
 use crate::policy_store::PolicyStore;
+use crate::sockets::Sockets;
 use crate::ssh::offered::OfferedKeys;
 use crate::ssh::signing::{Approvals, SshState};
 
@@ -109,6 +111,8 @@ pub struct Daemon {
     /// Counts SSH signing prompts of all tabs that were shown and not
     /// approved. Never locked across an await.
     pub(crate) ssh_prompts: std::sync::Mutex<CancellationLimiter>,
+    /// The sockets as they were bound, to notice a relay in their place.
+    pub(crate) sockets: Arc<Sockets>,
     pub(crate) prompt_gate: Semaphore,
     pub(crate) waiting: AtomicUsize,
     /// Requests currently being served; the key is kept while > 0.
@@ -161,6 +165,7 @@ impl Daemon {
             ssh_prompts: std::sync::Mutex::new(CancellationLimiter::for_all_ssh_prompts()),
             policy_store: PolicyStore::new(state_dir),
             audit: AuditLog::new(state_dir),
+            sockets: Arc::default(),
             prompt_gate: Semaphore::new(1),
             waiting: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
@@ -230,6 +235,7 @@ impl Daemon {
 
     /// Serves connections forever.
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
+        self.sockets.main.watch(&listener);
         let housekeeping = Arc::clone(&self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));

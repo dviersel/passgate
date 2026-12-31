@@ -182,6 +182,9 @@ impl Daemon {
         self.check_limits(limit_as, signing).await?;
         if signing {
             self.end_stale_unlocks().await;
+            if self.sockets.agent.is_replaced() {
+                return Err(DenyReason::AgentSocketReplaced);
+            }
             if self.state.lock().await.ssh.session.is_some_and(|s| s.locked) {
                 return Err(DenyReason::ScreenLocked);
             }
@@ -352,7 +355,7 @@ impl Daemon {
     }
 
     /// Expires grants; forgets the key when none is left. Ends SSH unlocks
-    /// that are due.
+    /// that are due, and looks after the sockets.
     pub async fn housekeeping(&self) {
         let now = self.c.clock.mono();
         let expired = self.state.lock().await.grants.expire(now);

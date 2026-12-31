@@ -50,6 +50,9 @@ pub enum DenyReason {
     /// The agent connection is forwarded to another host, or was bound to
     /// another SSH session.
     SshSession,
+    /// Another file is in the place of the agent socket, so the client may be
+    /// a relay that the owner knows nothing of.
+    AgentSocketReplaced,
     /// An internal error happened (INV-11: fail closed).
     InternalError,
 }

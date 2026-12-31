@@ -48,6 +48,7 @@ pub(crate) fn denied(reason: DenyReason) -> Response {
         DenyReason::NotLoggedIn => "not logged in; run `pgate login`",
         DenyReason::SshKeyUnavailable => "the SSH key is not available",
         DenyReason::SshSession => "this SSH session may not use the key",
+        DenyReason::AgentSocketReplaced => "the SSH agent socket was replaced; restart Passgate",
         DenyReason::InternalError => "denied because of an internal error (see daemon log)",
     };
     err(ErrorCode::Denied, msg)
