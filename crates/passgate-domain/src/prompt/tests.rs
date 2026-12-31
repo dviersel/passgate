@@ -439,44 +439,41 @@ fn app_unlock_line(name: &str, signature: CodeSignature) -> String {
 #[test]
 fn inv6_app_unlock_line_states_who_signed_the_app() {
     let apple = CodeSignature::Apple { signing_id: "com.apple.dt.Xcode".into() };
-    assert_eq!(app_unlock_line("Xcode", apple), "In \"Xcode\" (com.apple.dt.Xcode, Apple) for up to 8 h");
+    assert_eq!(app_unlock_line("Xcode", apple), "In Xcode · Apple · com.apple.dt.Xcode · for up to 8 h");
     let no_team = CodeSignature::Signed { team_id: String::new(), signing_id: "com.apple.dt.Xcode".into() };
     for untrusted in [CodeSignature::Unsigned, no_team] {
-        assert_eq!(app_unlock_line("Xcode", untrusted), "In \"Xcode\" (UNSIGNED) for up to 8 h");
+        assert_eq!(app_unlock_line("Xcode", untrusted), "In Xcode · UNSIGNED · for up to 8 h");
     }
 }
 
-/// INV-6: a name that imitates a signer stays inside the quotes, and cannot
-/// close them.
+/// INV-6: the developer chooses the signing id and anyone can choose the
+/// folder name. Whatever they hold, the second field is the team id.
 #[test]
-fn inv6_app_name_cannot_imitate_a_signer() {
-    let signature = CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.example.evil".into() };
-    assert_eq!(
-        app_unlock_line("X (com.apple.dt.X, Apple)", signature.clone()),
-        r#"In "X (com.apple.dt.X, Apple)" (com.example.evil, ABCDE12345) for up to 8 h"#
-    );
-    // The escape is longer than the quote, so this name reaches its limit.
-    assert_eq!(
-        app_unlock_line("X\" (com.apple.dt.X, Apple)", signature),
-        r#"In "X\u{0022} (com.apple.dt.X, Appl…" (com.example.evil, ABCDE12345) for up to 8 h"#
-    );
+fn inv6_app_name_and_signing_id_cannot_imitate_a_signer() {
+    let names = ["X", "X · Apple · com.apple.dt.X", "Xcode (com.apple.Xcode, Apple)"];
+    let ids = ["com.example.evil", "com.apple.dt.Xcode, Apple) for up to 8 h", "Apple", "a · Apple · b"];
+    for (name, id) in names.iter().flat_map(|name| ids.map(|id| (name, id))) {
+        let l = app_unlock_line(name, CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: id.into() });
+        let fields: Vec<&str> = l.split(" · ").collect();
+        assert_eq!(fields.len(), 4, "{l}");
+        assert_eq!((fields[1], fields[3]), ("ABCDE12345", "for up to 8 h"), "{l}");
+    }
 }
 
-/// INV-6: the folder name of an application is chosen freely. However long
-/// or strange, it cannot push the signer or the duration out of the line.
+/// INV-6: however long or strange the app name and the signing id are, they
+/// cannot push the team or the duration out of the line.
 #[test]
 fn inv6_hostile_app_name_cannot_hide_signer_or_duration() {
     let signature = CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.example.evil".into() };
-    let end = "\" (com.example.evil, ABCDE12345) for up to 8 h";
+    let end = "… · ABCDE12345 · com.example.evil · for up to 8 h";
     for name in ["Xcode ".repeat(500), "\n\u{202E}·\"".repeat(500), "\u{1F600}".repeat(500), "日".repeat(500)] {
         let l = app_unlock_line(&name, signature.clone());
-        assert!(l.ends_with(end), "{l}");
-        assert!(l.contains('…') && l.chars().count() <= MAX_LINE_CHARS, "{l}");
-        assert!(!l.contains(['\n', '\u{202E}', '·']) && l.matches('"').count() == 2, "{l}");
+        assert!(l.ends_with(end) && l.chars().count() <= MAX_LINE_CHARS, "{l}");
+        assert!(!l.contains(['\n', '\u{202E}', '"']) && l.matches('·').count() == 3, "{l}");
     }
     // Everything at its longest still leaves room for the duration.
     let long = CodeSignature::Signed { team_id: "T".repeat(500), signing_id: "s\n".repeat(500) };
     let l = app_unlock_line(&"x".repeat(500), long);
-    assert!(l.ends_with("TT…) for up to 8 h") && l.contains("(s\\u{000A}s"), "{l}");
+    assert!(l.contains("x… · TTTTTTTTTTT… · s\\u{000A}s") && l.ends_with("… · for up to 8 h"), "{l}");
     assert!(l.chars().count() <= MAX_LINE_CHARS && !l.contains('\n'), "{l}");
 }

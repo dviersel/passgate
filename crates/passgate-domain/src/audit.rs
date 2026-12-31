@@ -72,8 +72,14 @@ fn describe_use(usage: &SshUse) -> String {
 fn describe_tab(tab: Option<&Tab>) -> String {
     match tab {
         Some(Tab::Terminal { device, .. }) => format!("in ttys {device:#x}"),
-        // `escape_name` also escapes quotes, so the name cannot close them.
-        Some(Tab::App { name, signature, .. }) => format!("in app \"{}\", {signature}", escape_name(name)),
+        // `escape_for_display` leaves `·` alone; `escape_name` escapes it, so
+        // no part can imitate another.
+        Some(Tab::App { name, signature, .. }) => {
+            let (signer, id) = signature.signer_and_id();
+            let parts: Vec<String> =
+                [Some(name.as_str()), Some(signer), id].into_iter().flatten().map(escape_name).collect();
+            format!("in app {}", parts.join(" · "))
+        }
         None => "without a tab".to_owned(),
     }
 }
@@ -158,24 +164,25 @@ mod tests {
             describe_operation(&sign(SshUse::Login { user: "git".into() }, Some(tty))),
             r#"use ssh key "github" in "Work" SHA256:abc for login as git in ttys 0x10000007"#
         );
-        let app = |name: &str| Tab::App {
-            pid: 1,
-            pid_version: 1,
-            executable: "/x".into(),
-            name: name.into(),
-            signature: CodeSignature::Signed {
-                team_id: "2ZEFAR8TH3".into(),
-                signing_id: "com.jetbrains.intellij".into(),
-            },
+        let in_app = |name: &str, signature| {
+            let app = Tab::App { pid: 1, pid_version: 1, executable: "/x".into(), name: name.into(), signature };
+            let d = describe_operation(&sign(SshUse::GitSignature, Some(app)));
+            d.split_once(" for a git signature ").unwrap().1.to_owned()
         };
-        for (name, shown) in [
-            ("IntelliJ IDEA", r#""IntelliJ IDEA""#),
-            ("X (com.apple.dt.X, Apple)", r#""X (com.apple.dt.X, Apple)""#),
-            ("X\" (com.apple.dt.X, Apple)", r#""X\u{0022} (com.apple.dt.X, Apple)""#),
-        ] {
-            let d = describe_operation(&sign(SshUse::GitSignature, Some(app(name))));
-            let end = format!("for a git signature in app {shown}, signed com.jetbrains.intellij (2ZEFAR8TH3)");
-            assert!(d.ends_with(&end), "{d}");
+        let signed = |id: &str| CodeSignature::Signed { team_id: "2ZEFAR8TH3".into(), signing_id: id.into() };
+        assert_eq!(
+            in_app("IntelliJ IDEA", signed("com.jetbrains.intellij")),
+            "in app IntelliJ IDEA · 2ZEFAR8TH3 · com.jetbrains.intellij"
+        );
+        let apple = CodeSignature::Apple { signing_id: "com.apple.dt.Xcode".into() };
+        assert_eq!(in_app("Xcode", apple), "in app Xcode · Apple · com.apple.dt.Xcode");
+        assert_eq!(in_app("X", CodeSignature::Unsigned), "in app X · UNSIGNED");
+        for name in ["X · Apple · com.apple.dt.X", "Xcode (com.apple.Xcode, Apple)"] {
+            for id in ["com.apple.dt.Xcode, Apple) for up to 8 h", "Apple", "a · Apple · b"] {
+                let d = in_app(name, signed(id));
+                let fields: Vec<&str> = d.split(" · ").collect();
+                assert_eq!((fields.len(), fields[1]), (3, "2ZEFAR8TH3"), "{d}");
+            }
         }
         let namespace = format!("a\n{}", "x".repeat(10_000));
         let d = describe_operation(&sign(SshUse::OtherSignature { namespace }, None));

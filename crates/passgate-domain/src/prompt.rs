@@ -165,25 +165,20 @@ fn duration_words(secs: u64) -> String {
     }
 }
 
-/// `"IntelliJ IDEA" (com.jetbrains.intellij, 2ZEFAR8TH3)`,
-/// `"Xcode" (com.apple.dt.Xcode, Apple)` or `"X" (UNSIGNED)`.
+/// `IntelliJ IDEA · 2ZEFAR8TH3 · com.jetbrains.intellij`,
+/// `Xcode · Apple · com.apple.dt.Xcode` or `X · UNSIGNED`.
 ///
-/// The name is that of the bundle's folder, which anyone can choose, so the
-/// verified signer always follows it. The quotes keep a name such as
-/// `X (com.apple.dt.X, Apple)` apart from the signer; a quote in the name is
-/// escaped, so it cannot close them. Each part has its own budget: a long
-/// name cannot push the signer, or what comes after it, out of the line.
+/// The name is that of the bundle's folder, which anyone can choose, and the
+/// developer chooses the signing id. So the part nobody can choose comes
+/// right after the name, and `·`, which [`escape_name`] escapes, separates
+/// the parts: neither text can imitate another part. Each has its own
+/// budget, so a long one cannot push the others, or the duration, out of the
+/// line.
 fn app_place(app: &str, signature: &CodeSignature) -> String {
-    let signer = |s: &str| truncate_chars(&escape_name(s), SIGNER_MAX);
-    let signed_by = match signature {
-        CodeSignature::Apple { signing_id } => format!("{}, Apple", signer(signing_id)),
-        CodeSignature::Signed { team_id, signing_id } if !team_id.is_empty() => {
-            format!("{}, {}", signer(signing_id), truncate_chars(&escape_name(team_id), TEAM_MAX))
-        }
-        // Backends give no tab to these; never show them as trusted.
-        CodeSignature::Signed { .. } | CodeSignature::Unsigned => "UNSIGNED".to_owned(),
-    };
-    format!("\"{}\" ({signed_by})", name(app))
+    let (signer, id) = signature.signer_and_id();
+    let signer = truncate_chars(&escape_name(signer), TEAM_MAX);
+    let id = id.map_or_else(String::new, |id| format!(" · {}", truncate_chars(&escape_name(id), SIGNER_MAX)));
+    format!("{} · {signer}{id}", name(app))
 }
 
 /// `In this tab for up to 8 h`, with [`app_place`] for an application;
@@ -191,7 +186,7 @@ fn app_place(app: &str, signature: &CodeSignature) -> String {
 fn unlock_line(usage: &SshUse, tab: Option<&Tab>, unlock_secs: u64) -> Option<String> {
     let place = match tab? {
         Tab::Terminal { .. } => "this tab".to_owned(),
-        Tab::App { name: app, signature, .. } => app_place(app, signature),
+        Tab::App { name: app, signature, .. } => format!("{} ·", app_place(app, signature)),
     };
     (unlock_secs > 0 && usage.may_unlock())
         .then(|| line(&format!("In {place} for up to {}", duration_words(unlock_secs))))

@@ -32,6 +32,20 @@ pub enum CodeSignature {
     Unsigned,
 }
 
+impl CodeSignature {
+    /// Who vouches for the code, then its signing id. The first part is the
+    /// one nobody can choose: the team id, `Apple` or `UNSIGNED` (also for a
+    /// malformed signature without a team). The signing id is untrusted text
+    /// chosen by the developer. Neither is escaped.
+    pub(crate) fn signer_and_id(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Apple { signing_id } => ("Apple", Some(signing_id)),
+            Self::Signed { team_id, signing_id } if !team_id.is_empty() => (team_id, Some(signing_id)),
+            Self::Signed { .. } | Self::Unsigned => ("UNSIGNED", None),
+        }
+    }
+}
+
 impl fmt::Display for CodeSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
