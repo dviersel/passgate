@@ -163,10 +163,17 @@ async fn main() -> anyhow::Result<()> {
     let c = components(&args, &state_dir)?;
     let daemon = Arc::new(Daemon::new(c, &state_dir, cfg!(feature = "insecure-dev"))?);
     let listener = bind(&socket).await?;
+    let agent_socket = state_dir.join(naming::AGENT_SOCKET_FILE_NAME);
+    let agent_listener = bind(&agent_socket).await?;
     if cfg!(feature = "insecure-dev") {
         warn!("INSECURE development daemon listening on {}", socket.display());
     } else {
         info!("listening on {}", socket.display());
     }
-    daemon.serve(listener).await
+    info!("SSH agent listening on {}", agent_socket.display());
+    // launchd starts the daemon again if either socket stops being served.
+    tokio::select! {
+        ended = Arc::clone(&daemon).serve(listener) => ended,
+        ended = daemon.serve_agent(agent_listener) => ended,
+    }
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use passgate_backend_api::{IdentifyError, KeyCell, KeyGuard};
+use passgate_backend_api::{ClientIdentity, IdentifyError, KeyCell, KeyGuard};
 use passgate_backend_fake::{FakeBackend, FakePeerIdentifier, UserAction};
 use passgate_daemon::clock::ManualClock;
 use passgate_daemon::policy_store::PolicyStore;
@@ -33,6 +33,8 @@ pub fn identity(pid: u32) -> ProcessIdentity {
 pub struct Harness {
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,
+    /// The SSH agent socket.
+    pub agent_socket: PathBuf,
     pub backend: FakeBackend,
     pub clock: ManualClock,
     pub vault: Arc<FakeVault>,
@@ -51,6 +53,8 @@ pub struct Budgets {
     pub approval: Duration,
     pub request: Duration,
     pub write: Duration,
+    pub agent_message: Duration,
+    pub agent_idle: Duration,
 }
 
 impl Default for Budgets {
@@ -59,6 +63,8 @@ impl Default for Budgets {
             approval: passgate_daemon::APPROVAL_TIMEOUT,
             request: passgate_daemon::CONNECTION_TIMEOUT,
             write: passgate_daemon::WRITE_TIMEOUT,
+            agent_message: passgate_daemon::ssh::agent::MESSAGE_TIMEOUT,
+            agent_idle: passgate_daemon::ssh::agent::IDLE_TIMEOUT,
         }
     }
 }
@@ -93,11 +99,12 @@ impl Harness {
         let player: Arc<dyn SoundPlayer> = Arc::new(sound.clone());
         #[cfg(not(feature = "insecure-dev"))]
         let player: Arc<dyn SoundPlayer> = Arc::new(passgate_daemon::NoSound);
-        let (socket, vault, clock, daemon) =
+        let (socket, agent_socket, vault, clock, daemon) =
             Self::spawn_daemon(dir.path(), &backend, &who, &player, "pgated.sock", budgets);
         Self {
             dir,
             socket,
+            agent_socket,
             backend,
             clock,
             vault,
@@ -118,15 +125,20 @@ impl Harness {
         player: &Arc<dyn SoundPlayer>,
         socket_name: &str,
         budgets: Budgets,
-    ) -> (PathBuf, Arc<FakeVault>, ManualClock, Arc<Daemon>) {
+    ) -> (PathBuf, PathBuf, Arc<FakeVault>, ManualClock, Arc<Daemon>) {
         let w = Arc::clone(who);
+        let client = Arc::clone(who);
+        let peers = FakePeerIdentifier::scripted(move |_| w.lock().unwrap().clone()).scripted_client(move |_| {
+            let process = client.lock().unwrap().clone()?;
+            Ok(ClientIdentity { process, tab: None, program: None })
+        });
         let key_cell = KeyCell::new();
         let vault = Arc::new(FakeVault::seeded(key_cell.clone()));
         let clock = ManualClock::default();
         let c = Components {
             approval: Arc::new(backend.clone()),
             keys: Arc::new(backend.clone()),
-            peers: Arc::new(FakePeerIdentifier::scripted(move |_| w.lock().unwrap().clone())),
+            peers: Arc::new(peers),
             vault: vault.clone(),
             key_cell,
             clock: Arc::new(clock.clone()),
@@ -134,20 +146,26 @@ impl Harness {
         };
         let daemon = Daemon::new(c, dir, true).unwrap();
         let daemon = daemon.with_approval_timeout(budgets.approval).with_request_timeout(budgets.request);
-        let daemon = Arc::new(daemon.with_write_timeout(budgets.write));
+        let daemon = daemon.with_write_timeout(budgets.write);
+        let daemon = daemon.with_agent_message_timeout(budgets.agent_message);
+        let daemon = Arc::new(daemon.with_agent_idle_timeout(budgets.agent_idle));
         let socket = dir.join(socket_name);
         let listener = UnixListener::bind(&socket).unwrap();
         tokio::spawn(Arc::clone(&daemon).serve(listener));
-        (socket, vault, clock, daemon)
+        let agent_socket = dir.join(socket_name.replace("pgated", "agent"));
+        let listener = UnixListener::bind(&agent_socket).unwrap();
+        tokio::spawn(Arc::clone(&daemon).serve_agent(listener));
+        (socket, agent_socket, vault, clock, daemon)
     }
 
     /// Simulates the daemon being killed and restarted by launchd: a new
     /// daemon on the same state directory and backend, nothing in memory.
     pub fn restart(&mut self) {
         let name = format!("pgated-{}.sock", self.dir.path().read_dir().unwrap().count());
-        let (socket, vault, clock, daemon) =
+        let (socket, agent_socket, vault, clock, daemon) =
             Self::spawn_daemon(self.dir.path(), &self.backend, &self.who, &self.player, &name, self.budgets);
-        (self.socket, self.vault, self.clock, self.daemon) = (socket, vault, clock, daemon);
+        (self.socket, self.agent_socket) = (socket, agent_socket);
+        (self.vault, self.clock, self.daemon) = (vault, clock, daemon);
     }
 
     pub fn state_dir(&self) -> &Path {

@@ -103,6 +103,12 @@ pub struct Daemon {
     request_timeout: Duration,
     /// Time budget of an approved SSH key write; [`WRITE_TIMEOUT`] by default.
     pub(crate) write_timeout: Duration,
+    /// Time a client of the agent socket has to finish a started message;
+    /// [`ssh::agent::MESSAGE_TIMEOUT`] by default.
+    pub(crate) agent_message_timeout: Duration,
+    /// Time a connection to the agent socket may stay open between messages;
+    /// [`ssh::agent::IDLE_TIMEOUT`] by default.
+    pub(crate) agent_idle_timeout: Duration,
     /// One key is opened at a time: the derivation is slow and cannot be
     /// cancelled, and prompts need the same blocking threads.
     pub(crate) derivation: Arc<Semaphore>,
@@ -136,6 +142,8 @@ impl Daemon {
             approval_timeout: APPROVAL_TIMEOUT,
             request_timeout: CONNECTION_TIMEOUT,
             write_timeout: WRITE_TIMEOUT,
+            agent_message_timeout: ssh::agent::MESSAGE_TIMEOUT,
+            agent_idle_timeout: ssh::agent::IDLE_TIMEOUT,
             derivation: Arc::new(Semaphore::new(1)),
         })
     }
@@ -162,6 +170,22 @@ impl Daemon {
     #[must_use]
     pub fn with_write_timeout(mut self, d: Duration) -> Self {
         self.write_timeout = d;
+        self
+    }
+
+    /// Sets the time a client of the agent socket has to finish a started
+    /// message (default [`ssh::agent::MESSAGE_TIMEOUT`]).
+    #[must_use]
+    pub fn with_agent_message_timeout(mut self, d: Duration) -> Self {
+        self.agent_message_timeout = d;
+        self
+    }
+
+    /// Sets the time a connection to the agent socket may stay open between
+    /// messages (default [`ssh::agent::IDLE_TIMEOUT`]).
+    #[must_use]
+    pub fn with_agent_idle_timeout(mut self, d: Duration) -> Self {
+        self.agent_idle_timeout = d;
         self
     }
 
