@@ -17,7 +17,7 @@
 //! - Anything else that changes the file's ctime (its mode, owner, extended
 //!   attributes or number of links) counts as a replacement too.
 
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,10 +51,11 @@ struct FileId {
     ctime: (i64, i64),
 }
 
-/// The file at `path` itself, without following a link.
+/// The socket at `path` itself. `None` for anything else, also for a link to
+/// it: the target of a link can change without a trace on the link.
 fn file_id(path: &Path) -> Option<FileId> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    Some(FileId { device: m.dev(), inode: m.ino(), ctime: (m.ctime(), m.ctime_nsec()) })
+    m.file_type().is_socket().then(|| FileId { device: m.dev(), inode: m.ino(), ctime: (m.ctime(), m.ctime_nsec()) })
 }
 
 /// Connects to `path` and returns `Some` if that reaches `listener` of this
@@ -218,6 +219,18 @@ mod tests {
             watch.await.expect("does not hang");
             assert!(socket.newly_replaced(), "{what}");
         }
+    }
+
+    #[tokio::test]
+    async fn inv8_first_look_refuses_a_link_to_the_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, aside) = (dir.path().join("s"), dir.path().join("aside"));
+        let listener = UnixListener::bind(&path).unwrap();
+        std::fs::rename(&path, &aside).unwrap();
+        std::os::unix::fs::symlink(&aside, &path).unwrap();
+        let socket = WatchedSocket::default();
+        socket.watch(&listener).await;
+        assert!(socket.newly_replaced(), "the link leads to us now, but its target can change");
     }
 
     #[tokio::test]
