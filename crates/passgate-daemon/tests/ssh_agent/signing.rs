@@ -851,14 +851,60 @@ async fn renamed_vault_is_denied_once_then_prompts_with_the_new_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn trashed_item_is_denied() {
+async fn trashed_item_is_not_offered_any_more() {
+    let (h, key) = with_key().await;
+    let other_key = blob(&offer(&h, "server").await);
+    h.vault.trash_item("item-new-1").await;
+    let (lines, unchanged) = refused_after_approval(&h, &key).await;
+    assert!(!unchanged);
+    assert!(lines.iter().any(|l| l.contains("SshKeyUnavailable")), "{lines:?}");
+    assert_refused(&h, &key, &login(&key, "git"), "no prompt for it any more").await;
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &other_key, &login(&other_key, "git")).await.is_some(), "the other key stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trashed_item_ends_the_unlocks_of_its_key() {
+    let (h, key) = unlocked().await;
+    let list = h.backend.offered_ssh_keys().unwrap().unwrap();
+    h.vault.trash_item("item-new-1").await;
+    assert_covered(&h, &key, "nobody looked at the item yet").await;
+    h.in_tab(Some(tab(2)));
+    refused_after_approval(&h, &key).await;
+    // Only the list is put back, so that a leftover unlock would show.
+    h.backend.set_offered_ssh_keys(&list).unwrap();
+    h.in_tab(Some(tab(1)));
+    assert_prompts(&h, &key, "the unlock of the other tab").await;
+}
+
+/// Anything but certainty that the item is in the trash.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_item_stays_offered() {
+    use passgate_backend_api::VaultError;
+    let (h, key) = with_key().await;
+    let text = || "test".to_owned();
+    for error in [
+        VaultError::NotFound(text()),
+        VaultError::Ambiguous(text()),
+        VaultError::Upstream(text()),
+        VaultError::Invalid(text()),
+        VaultError::NotLoggedIn,
+        VaultError::Locked,
+    ] {
+        let what = error.to_string();
+        h.vault.fail_next_read(error);
+        let (_, unchanged) = refused_after_approval(&h, &key).await;
+        assert!(unchanged, "{what}");
+    }
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &key, &login(&key, "git")).await.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn item_titled_like_the_id_of_another_is_not_taken_for_it() {
     let (h, key) = with_key().await;
     let pem = h.vault_key("item-new-1").await;
     h.vault.trash_item("item-new-1").await;
-    let (lines, unchanged) = refused_after_approval(&h, &key).await;
-    assert!(lines.iter().any(|l| l.contains("SshKeyUnavailable")), "{lines:?}");
-    assert!(unchanged, "the list is left alone");
-    // Another item whose title is the id of the trashed one is not it.
     h.restore_key("item-new-1", &pem).await;
     let (_, unchanged) = refused_after_approval(&h, &key).await;
     assert!(unchanged, "the list is left alone");

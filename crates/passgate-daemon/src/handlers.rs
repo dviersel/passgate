@@ -55,7 +55,9 @@ pub(crate) fn denied(reason: DenyReason) -> Response {
 
 pub(crate) fn vault_err(e: &VaultError) -> Response {
     match e {
-        VaultError::NotFound(_) | VaultError::Ambiguous(_) => err(ErrorCode::NotFound, e.to_string()),
+        VaultError::NotFound(_) | VaultError::Trashed(_) | VaultError::Ambiguous(_) => {
+            err(ErrorCode::NotFound, e.to_string())
+        }
         VaultError::NotLoggedIn => err(ErrorCode::NotLoggedIn, e.to_string()),
         VaultError::Invalid(_) => err(ErrorCode::BadRequest, e.to_string()),
         VaultError::Locked | VaultError::Upstream(_) => {

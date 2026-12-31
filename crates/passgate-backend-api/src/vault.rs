@@ -57,9 +57,15 @@ pub enum VaultError {
     /// No session.
     #[error("not logged in; run `pgate login`")]
     NotLoggedIn,
-    /// Vault, item or field not found.
+    /// Vault, item or field not found. Not proof that it is gone: the Proton
+    /// library leaves out what it cannot open, for example when fetching a
+    /// key fails halfway.
     #[error("not found: {0}")]
     NotFound(String),
+    /// The item with this id is in the trash. Certain, unlike
+    /// [`VaultError::NotFound`].
+    #[error("not found: {0} is in the trash")]
+    Trashed(String),
     /// More than one item matches a title.
     #[error("ambiguous: {0}")]
     Ambiguous(String),
@@ -97,7 +103,8 @@ pub trait VaultPort: Send + Sync {
     async fn list_items(&self, vault: Option<&str>) -> Result<Vec<ItemSummary>, VaultError>;
     /// Reads an item (the reference's field is ignored). The reference may
     /// name the vault and item by id; the result carries the current vault
-    /// name and title. A trashed item is not found.
+    /// name and title. A trashed item is [`VaultError::Trashed`] when named by
+    /// id, and not found by title.
     async fn read_item(&self, reference: &ItemRef) -> Result<Item, VaultError>;
     /// Creates an item; returns its id.
     async fn create(&self, item: NewItemSpec) -> Result<String, VaultError>;

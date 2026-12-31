@@ -461,7 +461,7 @@ impl Daemon {
 
     /// Reads the approved private key and signs, unless nobody waits any more.
     /// Every refusal is audited.
-    async fn read_and_sign(&self, job: &Job, approval: &mut Approval) -> Result<Vec<u8>, DenyReason> {
+    async fn read_and_sign(self: &Arc<Self>, job: &Job, approval: &mut Approval) -> Result<Vec<u8>, DenyReason> {
         // The limit is for a read that hangs. Ending it any earlier could lose
         // a session token that Proton just renewed.
         let read = timeout(self.write_timeout, self.read_approved_key(job)).await.unwrap_or_else(|_| {
@@ -491,19 +491,33 @@ impl Daemon {
 
     /// Reads the private key and checks that it is the one that the prompt
     /// named: same item, same key, same names (INV-6). The error is what to
-    /// put in the audit log.
-    async fn read_approved_key(&self, job: &Job) -> Result<SigningKey, AuditOutcome> {
+    /// put in the audit log. An item in the trash is not offered any more.
+    async fn read_approved_key(self: &Arc<Self>, job: &Job) -> Result<SigningKey, AuditOutcome> {
         const UNAVAILABLE: AuditOutcome = AuditOutcome::Denied { reason: DenyReason::SshKeyUnavailable };
         const INTERNAL: AuditOutcome = AuditOutcome::Denied { reason: DenyReason::InternalError };
         let entry = &job.entry;
         let reference = ItemRef::new(&entry.vault_id, &entry.item_id, None).map_err(|_| INTERNAL)?;
-        let item = self.c.vault.read_item(&reference).await.map_err(|e| match e {
-            VaultError::NotFound(_) | VaultError::Ambiguous(_) => UNAVAILABLE,
-            _ => {
-                warn!("cannot read an SSH key item: {e}");
-                INTERNAL
+        let item = match self.c.vault.read_item(&reference).await {
+            Ok(item) => item,
+            Err(VaultError::Trashed(_)) => {
+                let (id, key) = (entry.item_id.clone(), &job.fingerprint.0);
+                match self.withdraw_with(move |o| o.remove(&id)).await {
+                    Ok(_) => warn!("the item of SSH key {key} is in the trash; the key is no longer offered"),
+                    Err(e) => warn!("the item of SSH key {key} is in the trash, but the key is still offered: {e}"),
+                }
+                return Err(UNAVAILABLE);
             }
-        })?;
+            // Only a trashed item is certainly gone, so the key stays offered.
+            Err(VaultError::NotFound(_) | VaultError::Ambiguous(_)) => {
+                let key = &job.fingerprint.0;
+                warn!("the item of SSH key {key} was not found; if it is gone, run `pgate ssh remove`");
+                return Err(UNAVAILABLE);
+            }
+            Err(e) => {
+                warn!("cannot read an SSH key item: {e}");
+                return Err(INTERNAL);
+            }
+        };
         // The id may have matched the title of another item.
         if item.id != entry.item_id {
             return Err(UNAVAILABLE);

@@ -4,7 +4,9 @@
 //! Vault: exact name or share id. Item: exact item id, else exact title
 //! among active (non-trashed) items. Several title matches are an error
 //! (stricter than pass-cli, which takes the first match), so a reference
-//! never silently picks one of two same-named items.
+//! never silently picks one of two same-named items. Only an item that is
+//! seen in the trash is reported as trashed: upstream leaves out items and
+//! vaults it cannot open, so a missing one may still exist.
 
 use pass::domain::{Item, ItemState, Vault};
 use passgate_backend_api::VaultError;
@@ -35,6 +37,9 @@ pub fn select_item<'a>(items: &'a [Item], selector: &str, vault_name: &str) -> R
     }
     let mut titled = active.by_ref().filter(|i| i.content.title == selector);
     match (titled.next(), titled.next()) {
+        (None, _) if items.iter().any(|i| i.id.value() == selector && i.state == ItemState::Trashed) => {
+            Err(VaultError::Trashed(format!("item \"{selector}\" in vault \"{vault_name}\"")))
+        }
         (None, _) => Err(VaultError::NotFound(format!("item \"{selector}\" in vault \"{vault_name}\""))),
         (Some(i), None) => Ok(i),
         (Some(_), Some(_)) => Err(VaultError::Ambiguous(format!("several items titled \"{selector}\""))),
@@ -84,7 +89,9 @@ mod tests {
         assert_eq!(select_item(&items, "Github", "V").expect("title").id.value(), "a");
         assert_eq!(select_item(&items, "a", "V").expect("id").content.title, "Github");
         assert!(matches!(select_item(&items, "Old", "V"), Err(VaultError::NotFound(_))), "trashed by title");
-        assert!(matches!(select_item(&items, "b", "V"), Err(VaultError::NotFound(_))), "trashed by id");
+        assert!(matches!(select_item(&items, "b", "V"), Err(VaultError::Trashed(_))), "trashed by id");
+        // Deleted for good, or left out by the library: nobody can tell.
+        assert!(matches!(select_item(&items, "c", "V"), Err(VaultError::NotFound(_))), "unknown id");
         assert!(matches!(select_item(&items, "github", "V"), Err(VaultError::NotFound(_))), "case-sensitive");
     }
 

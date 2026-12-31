@@ -45,6 +45,7 @@ pub struct FakeVault {
     reads_started: AtomicUsize,
     reads_finished: AtomicUsize,
     panic_on_read: AtomicBool,
+    fail_read: std::sync::Mutex<Option<VaultError>>,
 }
 
 impl FakeVault {
@@ -58,6 +59,7 @@ impl FakeVault {
             reads_started: AtomicUsize::new(0),
             reads_finished: AtomicUsize::new(0),
             panic_on_read: AtomicBool::new(false),
+            fail_read: std::sync::Mutex::default(),
             state: Mutex::new(State {
                 logged_in: false,
                 items: Vec::new(),
@@ -153,6 +155,15 @@ impl FakeVault {
         self.panic_on_read.store(true, Ordering::SeqCst);
     }
 
+    /// Makes the next item read fail with `error`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an earlier read panicked while taking its error.
+    pub fn fail_next_read(&self, error: VaultError) {
+        *self.fail_read.lock().expect("not poisoned") = Some(error);
+    }
+
     /// Loses the Proton session, or gets it back, without a logout.
     pub async fn set_logged_in(&self, logged_in: bool) {
         self.state.lock().await.logged_in = logged_in;
@@ -216,6 +227,8 @@ fn vault_for_new_item(s: &State, selector: &str, title: &str) -> Result<String, 
     Ok(vault.to_owned())
 }
 
+/// Like the Proton adapter: an active item by id or title, else certainty
+/// about a trashed one by id.
 fn find<'a>(s: &'a mut State, r: &ItemRef) -> Result<&'a mut StoredItem, VaultError> {
     let vault = vault_name(&s.vaults, r.vault());
     let items = &mut s.items;
@@ -226,6 +239,9 @@ fn find<'a>(s: &'a mut State, r: &ItemRef) -> Result<&'a mut StoredItem, VaultEr
         .map(|(n, _)| n)
         .collect();
     match matches.as_slice() {
+        [] if s.trashed.iter().any(|i| i.vault == vault && i.id == r.item()) => {
+            Err(VaultError::Trashed(format!("item \"{}\"", r.item())))
+        }
         [] => Err(VaultError::NotFound(format!("item \"{}\" in vault \"{}\"", r.item(), r.vault()))),
         [n] => Ok(&mut items[*n]),
         _ => Err(VaultError::Ambiguous(format!("several items titled \"{}\"", r.item()))),
@@ -291,6 +307,9 @@ impl VaultPort for FakeVault {
         let _open = self.reads.read().await;
         self.reads_finished.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panic_on_read.swap(false, Ordering::SeqCst), "told to panic");
+        if let Some(error) = self.fail_read.lock().expect("not poisoned").take() {
+            return Err(error);
+        }
         let mut s = self.unlocked().await?;
         let i = find(&mut s, reference)?;
         Ok(Item {

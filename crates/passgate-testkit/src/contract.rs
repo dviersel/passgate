@@ -55,7 +55,7 @@ pub async fn ssh_key_round_trip(v: &dyn VaultPort, key: &KeyCell, unlock: LocalK
     assert!(matches!(create().await, Err(VaultError::Invalid(_))), "duplicate title");
 
     v.delete(&by_ids).await.expect("trash");
-    assert!(matches!(v.read_item(&by_ids).await, Err(VaultError::NotFound(_))), "trashed item");
+    assert!(matches!(v.read_item(&by_ids).await, Err(VaultError::Trashed(_))), "trashed item");
 }
 
 /// Listing and reading work when unlocked.

@@ -204,7 +204,7 @@ impl Daemon {
     /// Changes the list with `change`, which returns the entry it displaced,
     /// and ends the unlocks of that key. Both are done even if the request is
     /// given up halfway.
-    async fn withdraw_with(
+    pub(super) async fn withdraw_with(
         self: &Arc<Self>,
         change: impl FnOnce(&OfferedKeys) -> Result<Option<OfferedKey>, passgate_backend_api::KeyError> + Send + 'static,
     ) -> Result<bool, String> {
