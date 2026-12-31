@@ -36,6 +36,27 @@ fn me() -> (i32, u32) {
     (i32::try_from(std::process::id()).unwrap(), crate::ffi::current_uid())
 }
 
+/// A process of Apple's that outlives any check, however slow the machine.
+/// Dropping it ends it, also when the test failed.
+struct Sleeper(Child);
+
+impl Sleeper {
+    fn start() -> Self {
+        Self(Command::new("/bin/sleep").arg("600").spawn().unwrap())
+    }
+
+    fn pid(&self) -> i32 {
+        i32::try_from(self.0.id()).unwrap()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// A backend that can never touch the real Passgate key: bogus team, test
 /// tag, temporary state directory.
 fn test_backend(dir: &Path) -> MacBackend {
@@ -146,11 +167,8 @@ fn inv8_verifier_rejects_unsigned_peer() {
 
 #[test]
 fn inv6_apple_platform_binary_is_signed_by_apple() {
-    let mut child = Command::new("/bin/sleep").arg("5").spawn().unwrap();
-    let sig = code_signature_for_pid(i32::try_from(child.id()).unwrap());
-    let _ = child.kill();
-    let _ = child.wait();
-    match sig {
+    let sleeper = Sleeper::start();
+    match code_signature_for_pid(sleeper.pid()) {
         Ok(CodeSignature::Apple { signing_id }) => {
             assert!(signing_id.starts_with("com.apple."), "{signing_id}");
         }
@@ -634,11 +652,11 @@ fn tab_dies_with_its_session_leader() {
 
 #[test]
 fn app_tab_lives_as_long_as_that_process() {
-    let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    let pid = i32::try_from(child.id()).unwrap();
+    let sleeper = Sleeper::start();
+    let pid = sleeper.pid();
     let version = ffi::uniq_info(pid).unwrap().pid_version().unwrap();
     let app = |pid_version| Tab::App {
-        pid: child.id(),
+        pid: sleeper.0.id(),
         pid_version,
         executable: "/Applications/Some.app/Contents/MacOS/some".into(),
         name: "Some".into(),
@@ -648,8 +666,7 @@ fn app_tab_lives_as_long_as_that_process() {
     let monitor = MacSessionMonitor;
     assert!(monitor.tab_alive(&tab));
     assert!(!monitor.tab_alive(&reused));
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(sleeper);
     assert!(!monitor.tab_alive(&tab));
 }
 
@@ -692,11 +709,10 @@ fn inv11_process_of_another_user_gives_no_tab() {
 /// INV-11: a chain in which a process changed is refused.
 #[test]
 fn inv11_changed_chain_is_refused() {
-    let mut child = Command::new("/bin/sleep").arg("60").spawn().unwrap();
-    let chain = tab::chain_from(i32::try_from(child.id()).unwrap()).unwrap();
+    let sleeper = Sleeper::start();
+    let chain = tab::chain_from(sleeper.pid()).unwrap();
     assert_eq!(tab::recheck(&chain), Ok(()));
-    child.kill().unwrap();
-    child.wait().unwrap();
+    drop(sleeper);
     assert_eq!(tab::recheck(&chain), Err(IdentifyError::ProcessGone));
 }
 

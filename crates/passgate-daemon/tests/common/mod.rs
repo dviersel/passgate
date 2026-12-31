@@ -30,6 +30,15 @@ pub fn identity(pid: u32) -> ProcessIdentity {
     }
 }
 
+/// Whether the system has `tool`; if not, says that a test part is skipped.
+pub fn have_tool(tool: &str) -> bool {
+    let found = Path::new(tool).exists();
+    if !found {
+        eprintln!("skipped in part: no {tool} on this machine");
+    }
+    found
+}
+
 pub struct Harness {
     pub dir: tempfile::TempDir,
     pub socket: PathBuf,

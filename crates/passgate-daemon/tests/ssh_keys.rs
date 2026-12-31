@@ -68,19 +68,18 @@ fn offered(h: &Harness) -> Vec<String> {
     stored["keys"].as_array().unwrap().iter().map(|k| k["title"].as_str().unwrap().to_owned()).collect()
 }
 
-/// A throwaway key file made by the system's `ssh-keygen`.
-fn keygen(args: &[&str]) -> String {
+/// A throwaway key file made by the system's `ssh-keygen`, if there is one.
+fn keygen(args: &[&str]) -> Option<String> {
+    let tool = "/usr/bin/ssh-keygen";
+    if !have_tool(tool) {
+        return None;
+    }
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("key");
-    let status = std::process::Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-C", "keygen"])
-        .args(args)
-        .arg("-f")
-        .arg(&file)
-        .status()
-        .unwrap();
+    let status =
+        std::process::Command::new(tool).args(["-q", "-C", "keygen"]).args(args).arg("-f").arg(&file).status().unwrap();
     assert!(status.success());
-    std::fs::read_to_string(file).unwrap()
+    Some(std::fs::read_to_string(file).unwrap())
 }
 
 fn pem_with_comment(comment: &str) -> String {
@@ -201,8 +200,9 @@ async fn inv10_ssh_writes_denied_when_writes_are_off() {
         assert!(is_denied(&approved(&h, request).await));
     }
     // Refused before the key is opened: a wrong passphrase makes no difference.
-    let locked = keygen(&["-t", "ed25519", "-N", "correct horse"]);
-    assert!(is_denied(&approved(&h, import("c", &locked, None, Some("wrong"))).await));
+    if let Some(locked) = keygen(&["-t", "ed25519", "-N", "correct horse"]) {
+        assert!(is_denied(&approved(&h, import("c", &locked, None, Some("wrong"))).await));
+    }
     assert_eq!(h.prompts(), 0);
     assert!(offered(&h).is_empty());
 }
@@ -210,18 +210,13 @@ async fn inv10_ssh_writes_denied_when_writes_are_off() {
 #[tokio::test(flavor = "multi_thread")]
 async fn unsupported_or_malformed_key_is_refused_before_prompt() {
     let h = Harness::start().await;
-    let rsa = keygen(&["-t", "rsa", "-b", "2048", "-N", ""]);
-    let locked = keygen(&["-t", "ed25519", "-N", "correct horse"]);
     let label = "RSA PRIVATE KEY";
     let old = format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n");
     let good = ssh_key().0;
     let good = good.expose();
-    let cases = [
-        (import("k", &rsa, None, None), "ssh-rsa"),
+    let mut cases = vec![
         (import("k", "not a key", None, None), "not a valid OpenSSH key"),
         (import("k", &old, None, None), "not a valid OpenSSH key"),
-        (import("k", &locked, None, None), "needs a passphrase"),
-        (import("k", &locked, None, Some("wrong")), "wrong passphrase"),
         (import("a/b", good, None, None), "title"),
         (import("k\u{202E}", good, None, None), "title"),
         (create("a/b"), "title"),
@@ -235,6 +230,13 @@ async fn unsupported_or_malformed_key_is_refused_before_prompt() {
         (import("k", &pem_with_comment("a\nb"), None, None), "--comment"),
         (import("k", &pem_with_comment("a\u{202E}b"), None, None), "--comment"),
     ];
+    if let Some(rsa) = keygen(&["-t", "rsa", "-b", "2048", "-N", ""]) {
+        cases.push((import("k", &rsa, None, None), "ssh-rsa"));
+    }
+    if let Some(locked) = keygen(&["-t", "ed25519", "-N", "correct horse"]) {
+        cases.push((import("k", &locked, None, None), "needs a passphrase"));
+        cases.push((import("k", &locked, None, Some("wrong")), "wrong passphrase"));
+    }
     for (request, expected) in cases {
         let response = approved(&h, request).await;
         assert!(refusal(&response).contains(expected), "{expected}: {response:?}");
@@ -254,7 +256,7 @@ async fn bad_own_comment_is_replaced_by_a_given_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn encrypted_key_is_stored_decrypted() {
     let h = Harness::start().await;
-    let locked = keygen(&["-t", "ecdsa", "-b", "384", "-N", "correct horse"]);
+    let Some(locked) = keygen(&["-t", "ecdsa", "-b", "384", "-N", "correct horse"]) else { return };
     let made = key_of(approved(&h, import("k", &locked, None, Some("correct horse"))).await);
     assert_eq!(made.algorithm, "ecdsa-sha2-nistp384");
     // `add` refuses a stored key that still has a passphrase.
@@ -309,15 +311,17 @@ async fn add_uses_the_public_key_of_the_private_key() {
 async fn add_refuses_what_it_cannot_offer() {
     let h = Harness::start().await;
     let public = ssh_key().1;
-    stored_elsewhere(&h, "locked", &keygen(&["-t", "ed25519", "-N", "correct horse"]), &public).await;
-    stored_elsewhere(&h, "rsa", &keygen(&["-t", "rsa", "-b", "2048", "-N", ""]), &public).await;
     stored_elsewhere(&h, "odd", &pem_with_comment("a\u{202E}b"), &public).await;
-    for (reference, expected) in [
-        ("pass://Test/Github", "not an SSH key item"),
-        ("pass://Work/locked", "this key has a passphrase; import it with pgate ssh import"),
-        ("pass://Work/rsa", "ssh-rsa"),
-        ("pass://Work/odd", "fix the item"),
-    ] {
+    let mut cases = vec![("pass://Test/Github", "not an SSH key item"), ("pass://Work/odd", "fix the item")];
+    if let Some(locked) = keygen(&["-t", "ed25519", "-N", "correct horse"]) {
+        stored_elsewhere(&h, "locked", &locked, &public).await;
+        cases.push(("pass://Work/locked", "this key has a passphrase; import it with pgate ssh import"));
+    }
+    if let Some(rsa) = keygen(&["-t", "rsa", "-b", "2048", "-N", ""]) {
+        stored_elsewhere(&h, "rsa", &rsa, &public).await;
+        cases.push(("pass://Work/rsa", "ssh-rsa"));
+    }
+    for (reference, expected) in cases {
         let response = approved(&h, add(reference)).await;
         assert!(refusal(&response).contains(expected), "{expected}: {response:?}");
     }

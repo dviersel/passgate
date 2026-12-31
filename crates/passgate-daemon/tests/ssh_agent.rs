@@ -21,6 +21,9 @@ const CONNECTION_LIMIT: usize = 32;
 /// Only reached when the daemon does not do what the test waits for.
 const PATIENCE: Duration = Duration::from_secs(20);
 
+const SSH_ADD: &str = "/usr/bin/ssh-add";
+const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+
 const LIST: &[u8] = &[11];
 const REMOVE_ALL: &[u8] = &[19];
 const FAILURE: &[u8] = &[5];
@@ -105,7 +108,7 @@ fn listing(lines: &[&str]) -> Vec<u8> {
 
 /// Runs the system's `ssh-add` against `socket`, and no other agent.
 async fn ssh_add(socket: &Path, home: &Path, args: &[&str]) -> Output {
-    let mut command = tokio::process::Command::new("/usr/bin/ssh-add");
+    let mut command = tokio::process::Command::new(SSH_ADD);
     command.env_clear().env("SSH_AUTH_SOCK", socket).env("HOME", home).args(args);
     // `ssh-add -x` asks for a password; this one is not a secret.
     command.env("SSH_ASKPASS", "/bin/echo").env("SSH_ASKPASS_REQUIRE", "force");
@@ -121,8 +124,11 @@ async fn with_agent_limits(message: Duration, idle: Duration) -> Harness {
 #[tokio::test(flavor = "multi_thread")]
 async fn ssh_add_l_lists_offered_keys_without_a_prompt() {
     let h = Harness::start().await;
-    let none = ssh_add(&h.agent_socket, h.state_dir(), &["-L"]).await;
-    assert_eq!(String::from_utf8(none.stdout).unwrap().trim(), "The agent has no identities.");
+    let with_tool = have_tool(SSH_ADD);
+    if with_tool {
+        let none = ssh_add(&h.agent_socket, h.state_dir(), &["-L"]).await;
+        assert_eq!(String::from_utf8(none.stdout).unwrap().trim(), "The agent has no identities.");
+    }
 
     let lines = [offer(&h, "laptop").await, offer(&h, "server").await];
     let prompts = h.prompts();
@@ -133,15 +139,21 @@ async fn ssh_add_l_lists_offered_keys_without_a_prompt() {
     };
     let before = audit().await;
 
-    let listed = ssh_add(&h.agent_socket, h.state_dir(), &["-L"]).await;
-    assert!(listed.status.success(), "{listed:?}");
-    assert_eq!(String::from_utf8(listed.stdout).unwrap().lines().collect::<Vec<_>>(), lines);
-    let short = ssh_add(&h.agent_socket, h.state_dir(), &["-l"]).await;
-    let short = String::from_utf8(short.stdout).unwrap();
-    for (line, shown) in lines.iter().zip(short.lines()) {
-        assert!(shown.contains(&parse_public(line).unwrap().fingerprint), "{shown}");
+    for _ in 0..3 {
+        let raw = Client::connect(&h.agent_socket).await.ask(LIST).await.unwrap();
+        assert_eq!(raw, listing(&[&lines[0], &lines[1]]));
     }
-    assert_eq!(short.lines().count(), 2);
+    if with_tool {
+        let listed = ssh_add(&h.agent_socket, h.state_dir(), &["-L"]).await;
+        assert!(listed.status.success(), "{listed:?}");
+        assert_eq!(String::from_utf8(listed.stdout).unwrap().lines().collect::<Vec<_>>(), lines);
+        let short = ssh_add(&h.agent_socket, h.state_dir(), &["-l"]).await;
+        let short = String::from_utf8(short.stdout).unwrap();
+        for (line, shown) in lines.iter().zip(short.lines()) {
+            assert!(shown.contains(&parse_public(line).unwrap().fingerprint), "{shown}");
+        }
+        assert_eq!(short.lines().count(), 2);
+    }
 
     assert_eq!(h.prompts(), prompts + 1, "only the audit request asked");
     h.user(UserAction::Approve);
@@ -247,18 +259,19 @@ async fn other_agent_operations_fail() {
     let h = Harness::start().await;
     let line = offer(&h, "laptop").await;
     let prompts = h.prompts();
-    let home = tempfile::tempdir().unwrap();
-    let file = home.path().join("key");
-    let made = std::process::Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(made.success());
-
-    for args in [&[file.to_str().unwrap()][..], &["-D"], &["-x"]] {
-        let output = ssh_add(&h.agent_socket, home.path(), args).await;
-        assert!(!output.status.success(), "{args:?}: {output:?}");
+    if have_tool(SSH_ADD) && have_tool(SSH_KEYGEN) {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("key");
+        let made = std::process::Command::new(SSH_KEYGEN)
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        for args in [&[file.to_str().unwrap()][..], &["-D"], &["-x"]] {
+            let output = ssh_add(&h.agent_socket, home.path(), args).await;
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+        }
     }
     let mut client = Client::connect(&h.agent_socket).await;
     let query = [&[27][..], &string(b"query")].concat();
@@ -294,9 +307,14 @@ async fn invalid_bind_closes_connection() {
     assert_eq!(client.ask(&bind_request(&host, &[1; 32], &[2; 32], false)).await, None, "not the signed id");
 
     let mut client = Client::connect(&h.agent_socket).await;
-    let bind = bind_request(&host, &[1; 32], &[1; 32], false);
+    let bind = bind_request(&host, &[1; 32], &[1; 32], true);
     assert_eq!(client.ask(&bind).await.unwrap(), SUCCESS);
     assert_eq!(client.ask(&bind).await, None, "a repeated session id");
+
+    let mut client = Client::connect(&h.agent_socket).await;
+    assert_eq!(client.ask(&bind_request(&host, &[1; 32], &[1; 32], false)).await.unwrap(), SUCCESS);
+    let next = bind_request(&host, &[2; 32], &[2; 32], true);
+    assert_eq!(client.ask(&next).await, None, "a bind after one that does not forward");
 }
 
 #[tokio::test(flavor = "multi_thread")]

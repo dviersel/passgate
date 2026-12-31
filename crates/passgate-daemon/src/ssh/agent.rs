@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use tracing::{info, warn};
 use zeroize::Zeroizing;
 
-use crate::Daemon;
+use crate::{Daemon, conn};
 
 /// How long a client may take to finish a message it started, and to read an
 /// answer.
@@ -64,6 +64,9 @@ struct Binds {
     session_ids: Vec<Vec<u8>>,
     /// Whether the agent is forwarded to another host. Never reset.
     forwarded: bool,
+    /// Whether a session logs in itself. It is the last one of a connection,
+    /// as in OpenSSH's agent.
+    complete: bool,
 }
 
 impl Binds {
@@ -75,6 +78,7 @@ impl Binds {
             BindCheck::Invalid => false,
         };
         if !accepted
+            || self.complete
             || bind.session_id.len() > MAX_SESSION_ID
             || self.session_ids.len() == MAX_BINDS
             || self.session_ids.contains(&bind.session_id)
@@ -83,6 +87,7 @@ impl Binds {
         }
         self.session_ids.push(bind.session_id);
         self.forwarded |= bind.forwarding;
+        self.complete = !bind.forwarding;
         Ok(())
     }
 
@@ -108,12 +113,7 @@ impl Daemon {
     pub async fn serve_agent(self: Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
-                // That client is gone already; the socket is fine.
-                Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
-                Err(e) => return Err(e.into()),
-            };
+            let stream = conn::accept(&listener).await?;
             let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                 warn!("closing SSH agent connection: {MAX_CONNECTIONS} are open already");
                 continue;
@@ -196,7 +196,10 @@ impl Daemon {
                 warn!("cannot list the offered SSH keys: {e}");
                 return AgentReply::Failure;
             }
-            Err(_) => return AgentReply::Failure,
+            Err(_) => {
+                warn!("cannot list the offered SSH keys: the task failed");
+                return AgentReply::Failure;
+            }
         };
         let identities = keys.iter().map(|k| parse_public(&k.public_key).map(|p| (p.blob, p.comment)));
         identities.collect::<Result<_, _>>().map_or(AgentReply::Failure, AgentReply::Identities)
@@ -280,11 +283,8 @@ mod tests {
         let mut binds = Binds::default();
         assert!(binds.permitted(&blob, &login(&[1; 32], &blob)).is_some(), "older clients do not bind");
         binds.add(bind(&host, &[1; 32], false)).unwrap();
-        binds.add(bind(&host, &[2; 32], false)).unwrap();
-        for bound in [[1; 32], [2; 32]] {
-            let expected = SignData::Login { user: "git".into(), session_id: bound.to_vec() };
-            assert_eq!(binds.permitted(&blob, &login(&bound, &blob)), Some(expected));
-        }
+        let expected = SignData::Login { user: "git".into(), session_id: vec![1; 32] };
+        assert_eq!(binds.permitted(&blob, &login(&[1; 32], &blob)), Some(expected));
         assert_eq!(binds.permitted(&blob, &login(&[3; 32], &blob)), None);
         assert!(binds.permitted(&blob, &git_signature()).is_some(), "names no session");
         assert_eq!(binds.permitted(&blob, b"something else"), None);
@@ -298,6 +298,22 @@ mod tests {
         binds.add(bind(&host, &[2; 32], false)).unwrap();
         for data in [login(&[1; 32], &blob), login(&[2; 32], &blob), git_signature()] {
             assert_eq!(binds.permitted(&blob, &data), None);
+        }
+    }
+
+    #[test]
+    fn inv11_no_bind_after_one_that_does_not_forward() {
+        let host = key("host");
+        for forwarding in [false, true] {
+            let mut binds = Binds::default();
+            binds.add(bind(&host, &[1; 32], false)).unwrap();
+            assert!(binds.add(bind(&host, &[2; 32], forwarding)).is_err());
+
+            let mut binds = Binds::default();
+            binds.add(bind(&host, &[1; 32], true)).unwrap();
+            binds.add(bind(&host, &[2; 32], true)).unwrap();
+            binds.add(bind(&host, &[3; 32], false)).unwrap();
+            assert!(binds.add(bind(&host, &[4; 32], forwarding)).is_err());
         }
     }
 
@@ -320,11 +336,11 @@ mod tests {
     fn inv13_binds_are_bounded() {
         let host = key("host");
         let mut binds = Binds::default();
-        assert!(binds.add(bind(&host, &[0; MAX_SESSION_ID + 1], false)).is_err());
+        assert!(binds.add(bind(&host, &[0; MAX_SESSION_ID + 1], true)).is_err());
         for n in 0..MAX_BINDS {
-            binds.add(bind(&host, &[u8::try_from(n).unwrap(); MAX_SESSION_ID], false)).unwrap();
+            binds.add(bind(&host, &[u8::try_from(n).unwrap(); MAX_SESSION_ID], true)).unwrap();
         }
-        assert!(binds.add(bind(&host, &[99; 32], false)).is_err());
+        assert!(binds.add(bind(&host, &[99; 32], true)).is_err());
     }
 
     #[tokio::test]

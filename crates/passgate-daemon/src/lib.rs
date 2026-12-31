@@ -204,7 +204,7 @@ impl Daemon {
             }
         });
         loop {
-            let (stream, _) = listener.accept().await?;
+            let stream = conn::accept(&listener).await?;
             let me = Arc::clone(&self);
             tokio::spawn(async move { me.handle_connection(Conn::new(stream)).await });
         }

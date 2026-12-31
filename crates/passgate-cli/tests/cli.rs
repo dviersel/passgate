@@ -623,15 +623,20 @@ fn ssh_import_refuses_before_the_daemon_is_asked() {
         );
     }
     // Encrypted, and no terminal to type the passphrase on.
-    let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("key");
-    let made = std::process::Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "correct horse", "-f"])
-        .arg(&file)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    import(std::fs::read_to_string(file).unwrap()).code(2).stderr(predicate::str::contains("passphrase"));
+    let keygen = "/usr/bin/ssh-keygen";
+    if std::path::Path::new(keygen).exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        let made = std::process::Command::new(keygen)
+            .args(["-q", "-t", "ed25519", "-N", "correct horse", "-f"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        import(std::fs::read_to_string(file).unwrap()).code(2).stderr(predicate::str::contains("passphrase"));
+    } else {
+        eprintln!("skipped in part: no {keygen} on this machine");
+    }
     import("x".repeat(64 * 1024 + 1)).code(8).stderr(predicate::str::contains("larger than 64 KiB"));
     assert_eq!(e.prompt_count(), 0);
 }
