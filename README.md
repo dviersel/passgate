@@ -199,7 +199,7 @@ A key you move to the trash in Proton Pass is no longer offered once Passgate no
 
 The first use of a key needs Proton to be reachable; later uses under the same unlock do not.
 
-Check the line with `⌨` in the dialog: it should say `ssh · Apple · com.apple.ssh` (`ssh-keygen` for a commit), or name an app of yours. If all signing stops, look in `pgate audit tail`: `AgentSocketReplaced` means that something removed or replaced Passgate's agent socket. Find out which program did it before you restart Passgate.
+Check the line with `⌨` in the dialog: it should say `ssh · Apple · com.apple.ssh` (`ssh-keygen` for a commit), or name an app of yours. If all signing stops, look in `pgate audit tail`: `AgentSocketReplaced` means that something removed or replaced Passgate's agent socket. Find out which program did it before you restart Passgate with `launchctl kickstart -k gui/$(id -u)/nl.applab.passgate`.
 
 Read [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the limits.
 
