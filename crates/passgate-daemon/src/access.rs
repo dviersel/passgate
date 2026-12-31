@@ -184,10 +184,9 @@ impl Daemon {
         if let Some(conn) = conn {
             conn.progress("Waiting for Touch ID approval…").await;
         }
-        let result = self.run_backend(prompt, mode, signing).await;
-        drop(permit);
-
-        let key = match result {
+        // The permit is kept until a cancel is counted, so that the next
+        // prompt in line sees it.
+        let key = match self.run_backend(prompt, mode, signing).await {
             Ok(k) => k,
             Err(reason) => {
                 if matches!(reason, DenyReason::NotApproved | DenyReason::Timeout) {
@@ -199,6 +198,7 @@ impl Daemon {
                 return Err(reason);
             }
         };
+        drop(permit);
         if let Some(key) = key {
             // A key already in memory must equal the freshly unwrapped one.
             if self.c.key_cell.with(|held| held.ct_eq(&key)) == Some(false) {
