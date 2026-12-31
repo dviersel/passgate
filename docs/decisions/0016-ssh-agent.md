@@ -38,11 +38,13 @@ A changed name is updated in the list. An item in the trash is taken off the lis
 Without a Proton session nothing can be read, so the daemon refuses before the prompt, unless an unlock serves the request.
 
 ### A replaced socket
-The state directory belongs to the user, so any of their programs can move `agent.sock` aside, listen there itself and relay to the daemon. The daemon remembers device and inode of both sockets when it starts serving them. It compares them about once a second, before a signing prompt is shown, before an unlock is used and before it signs after an approval.
+The state directory belongs to the user, so any of their programs can move `agent.sock` aside, listen there itself and relay to the daemon. Before the daemon serves a socket, it connects to its path, checks that it reaches itself, and remembers device, inode and ctime of the file. If that fails, the socket counts as replaced. It compares them about once a second, before a signing prompt is shown, before an unlock is used and before it signs after an approval.
 - `agent.sock` missing or replaced: all unlocks end and signatures are refused without a prompt until the daemon restarts, also when the old socket is put back. Honest clients cannot reach the daemon then anyway.
 - `pgated.sock` missing or replaced: a warning in the log, because `pgate` verifies the daemon (INV-8).
 
-This does not catch a swap that is undone between two looks, or a relay that `ssh` is pointed at through `~/.ssh/config`. Nothing in the daemon can. The requester line of the prompt should say `ssh`, signed by Apple, or the owner's own app.
+A rename changes the ctime, so a socket that was moved and put back between two looks is noticed at the next one. Changing the mode, owner or extended attributes of the socket has the same effect; connecting to it or listing the directory has not.
+
+This is defence in depth. It does not catch the whole state directory being renamed and put back between two looks, or a relay that `ssh` is pointed at through `~/.ssh/config`. The requester line of the prompt should say `ssh`, signed by Apple, or the owner's own app.
 
 ### Forwarding
 A connection bound with the forwarding flag gets no signatures. Invalid session-bind signatures close the connection, and so does any bind after one without forwarding. Binds with a host key type that cannot be verified here (for example RSA) are accepted, because `ssh` may use them.

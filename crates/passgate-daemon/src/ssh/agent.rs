@@ -112,10 +112,13 @@ impl Binds {
 impl Daemon {
     /// Serves the SSH agent socket forever.
     pub async fn serve_agent(self: Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
-        self.sockets.agent.watch(&listener);
+        let mut early = self.sockets.agent.watch(&listener).await.into_iter();
         let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         loop {
-            let stream = conn::accept(&listener).await?;
+            let stream = match early.next() {
+                Some(stream) => stream,
+                None => conn::accept(&listener).await?,
+            };
             let Ok(slot) = Arc::clone(&slots).try_acquire_owned() else {
                 warn!("closing SSH agent connection: {MAX_CONNECTIONS} are open already");
                 continue;

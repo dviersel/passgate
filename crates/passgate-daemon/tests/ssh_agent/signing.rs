@@ -971,6 +971,16 @@ async fn inv8_housekeeping_notices_a_missing_agent_socket() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn inv8_agent_socket_moved_and_put_back_between_two_looks_is_noticed() {
+    let (h, key) = unlocked().await;
+    let connected = connect(&h).await;
+    std::fs::rename(move_aside(&h.agent_socket), &h.agent_socket).unwrap();
+    let before = h.prompts();
+    assert_eq!(ask(connected, &key, &login(&key, "git")).await, None);
+    assert_eq!(h.prompts(), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn inv8_no_signature_when_the_agent_socket_is_replaced_during_the_approval() {
     let (h, key) = with_key().await;
     let replace = || async { drop(move_aside(&h.agent_socket)) };

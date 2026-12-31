@@ -235,7 +235,7 @@ impl Daemon {
 
     /// Serves connections forever.
     pub async fn serve(self: Arc<Self>, listener: UnixListener) -> anyhow::Result<()> {
-        self.sockets.main.watch(&listener);
+        let mut early = self.sockets.main.watch(&listener).await.into_iter();
         let housekeeping = Arc::clone(&self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -245,7 +245,10 @@ impl Daemon {
             }
         });
         loop {
-            let stream = conn::accept(&listener).await?;
+            let stream = match early.next() {
+                Some(stream) => stream,
+                None => conn::accept(&listener).await?,
+            };
             let me = Arc::clone(&self);
             tokio::spawn(async move { me.handle_connection(Conn::new(stream)).await });
         }
