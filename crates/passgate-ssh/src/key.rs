@@ -184,6 +184,12 @@ pub fn parse_public(line: &str) -> Result<PublicKeyLine, KeyError> {
     describe(public.key_data(), public.comment().as_str_lossy())
 }
 
+/// The `SHA256:…` fingerprint of a public key in wire encoding; `None` if
+/// `blob` is not a public key.
+pub fn blob_fingerprint(blob: &[u8]) -> Option<String> {
+    PublicKey::from_bytes(blob).ok().map(|key| key.fingerprint(HashAlg::Sha256).to_string())
+}
+
 fn describe(key: &KeyData, comment: &str) -> Result<PublicKeyLine, KeyError> {
     let comment: String = comment.chars().map(|c| if breaks_line(c) { ' ' } else { c }).collect();
     let public = PublicKey::new(key.clone(), "");

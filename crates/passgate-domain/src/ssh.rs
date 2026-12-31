@@ -147,6 +147,11 @@ impl SshUnlockSet {
         before - self.unlocks.len()
     }
 
+    /// The tabs that hold an unlock, to find out which of them are gone.
+    pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
+        self.unlocks.iter().map(|u| &u.tab)
+    }
+
     /// Drops every unlock of `key` (the key was removed or withdrawn).
     pub fn remove_key(&mut self, key: &KeyFingerprint) {
         self.unlocks.retain(|u| &u.key != key);

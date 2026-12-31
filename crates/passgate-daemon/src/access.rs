@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use passgate_backend_api::{ApprovalError, KeyError, LocalKey, PromptCancel};
 use passgate_domain::{
     AccessRequest, AllowVia, ApprovalPrompt, ApprovalTicket, AuditEvent, AuditOutcome, Decision, DenyReason, Policy,
-    evaluate, grant_after_approval,
+    RequesterKey, evaluate, grant_after_approval,
 };
 use tracing::{info, warn};
 
@@ -150,22 +150,25 @@ impl Daemon {
 
     /// Obtains a fresh biometric approval for `prompt` and makes the key
     /// available in the key cell. Fails closed on every error (INV-11).
+    /// Progress goes to `conn`, if the client understands it. Cancelled
+    /// prompts are counted for `limit_as`.
     pub(crate) async fn fresh_approval(
         &self,
-        req: &AccessRequest,
         prompt: &ApprovalPrompt,
         mode: ApprovalMode,
-        conn: &mut Conn,
+        conn: Option<&mut Conn>,
+        limit_as: &RequesterKey,
     ) -> Result<(), DenyReason> {
-        let who = req.requester.requester_key();
-        if self.state.lock().await.limiter.is_blocked(&who, self.c.clock.mono()) {
+        if self.state.lock().await.limiter.is_blocked(limit_as, self.c.clock.mono()) {
             return Err(DenyReason::RateLimited);
         }
         // Prompt flood protection: one prompt on screen, a few waiting.
         // The guard releases the slot even if this future is cancelled.
         let _slot = QueueSlot::take(&self.waiting).ok_or(DenyReason::QueueFull)?;
         let permit = self.prompt_gate.acquire().await;
-        conn.progress("Waiting for Touch ID approval…").await;
+        if let Some(conn) = conn {
+            conn.progress("Waiting for Touch ID approval…").await;
+        }
         let result = self.run_backend(prompt, mode).await;
         drop(permit);
 
@@ -173,9 +176,9 @@ impl Daemon {
             Ok(k) => k,
             Err(reason) => {
                 if matches!(reason, DenyReason::NotApproved | DenyReason::Timeout) {
-                    let blocked = self.state.lock().await.limiter.record_cancel(&who, self.c.clock.mono());
+                    let blocked = self.state.lock().await.limiter.record_cancel(limit_as, self.c.clock.mono());
                     if blocked {
-                        warn!("requester {who:?} cancelled too often; auto-denying for a while");
+                        warn!("requester {limit_as:?} cancelled too often; auto-denying for a while");
                     }
                 }
                 return Err(reason);
@@ -236,8 +239,14 @@ impl Daemon {
     }
 
     /// Authorizes a list/read/write request: from a grant, or with a fresh
-    /// approval. On success the key is in the key cell.
-    pub(crate) async fn authorize(&self, req: &AccessRequest, conn: &mut Conn) -> Result<AllowVia, DenyReason> {
+    /// approval. On success the key is in the key cell. `conn` and `limit_as`
+    /// are as for [`Self::fresh_approval`].
+    pub(crate) async fn authorize(
+        &self,
+        req: &AccessRequest,
+        conn: Option<&mut Conn>,
+        limit_as: &RequesterKey,
+    ) -> Result<AllowVia, DenyReason> {
         self.housekeeping().await;
         let pre = self.precheck_policy().await;
         let decision = {
@@ -262,7 +271,7 @@ impl Daemon {
         if !self.c.keys.is_enrolled() {
             return Err(self.deny(req, DenyReason::InternalError).await);
         }
-        if let Err(reason) = self.fresh_approval(req, &prompt, ApprovalMode::UnlockKey, conn).await {
+        if let Err(reason) = self.fresh_approval(&prompt, ApprovalMode::UnlockKey, conn, limit_as).await {
             return Err(self.deny(req, reason).await);
         }
         let Some(policy) = self.with_key_policy().await else {
@@ -290,15 +299,17 @@ impl Daemon {
         Some(self.verify_policy(&key).await)
     }
 
-    /// Drops grants, key and decrypted state.
+    /// Drops grants, SSH unlocks, key and decrypted state.
     pub(crate) async fn lock_now(&self) {
         self.flush_audit().await;
         self.state.lock().await.grants.clear();
+        self.end_all_unlocks().await;
         self.c.key_cell.clear();
         self.c.vault.on_lock().await;
     }
 
-    /// Expires grants; forgets the key when none is left.
+    /// Expires grants; forgets the key when none is left. Ends SSH unlocks
+    /// that are due.
     pub async fn housekeeping(&self) {
         let now = self.c.clock.mono();
         let expired = self.state.lock().await.grants.expire(now);
@@ -314,6 +325,7 @@ impl Daemon {
             .await;
         }
         self.after_request().await;
+        self.end_stale_unlocks().await;
     }
 
     /// Called after each request: keep the key only while grants live.

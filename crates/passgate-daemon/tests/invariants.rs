@@ -586,5 +586,7 @@ async fn inv10_ssh_unlock_change_is_bounded_and_needs_approval() {
     assert!(is_denied(&h.call(Request::PolicySet(PolicyChange::SshUnlock(0))).await));
     h.user(UserAction::Approve);
     let r = h.call(Request::PolicySet(PolicyChange::SshUnlock(0))).await;
-    assert!(matches!(r, Response::Policy(_)), "{r:?}");
+    assert!(matches!(&r, Response::Policy(p) if p.ssh_unlock_secs == 0), "{r:?}");
+    let shown = h.call(Request::PolicyShow).await;
+    assert!(matches!(&shown, Response::Policy(p) if p.ssh_unlock_secs == 0), "{shown:?}");
 }

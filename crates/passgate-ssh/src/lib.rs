@@ -15,6 +15,6 @@ mod wire;
 pub use agent::{
     AgentReply, AgentRequest, BindCheck, MAX_MESSAGE, SessionBind, check_bind, encode_reply, parse_request,
 };
-pub use key::{KeyError, PublicKeyLine, SigningKey, comment_problem, parse_public};
+pub use key::{KeyError, PublicKeyLine, SigningKey, blob_fingerprint, comment_problem, parse_public};
 pub use signdata::{SignData, classify};
 pub use wire::Malformed;

@@ -4,3 +4,4 @@
 pub mod agent;
 pub(crate) mod keys;
 pub mod offered;
+pub(crate) mod signing;

@@ -38,6 +38,14 @@ pub enum DenyReason {
     Timeout,
     /// The requester could not be identified (INV-11).
     UnidentifiedRequester,
+    /// The screen is locked, so nobody is there to approve a signature.
+    ScreenLocked,
+    /// The SSH key is not offered, or its item is gone or has another name
+    /// than the prompt showed (INV-6).
+    SshKeyUnavailable,
+    /// The agent connection is forwarded to another host, or was bound to
+    /// another SSH session.
+    SshSession,
     /// An internal error happened (INV-11: fail closed).
     InternalError,
 }

@@ -231,7 +231,8 @@ enum PolicyCmd {
     /// Show the policy.
     Show,
     /// Change a setting: grant-ttl <0..300>, allow-run <true|false>, allow-writes <true|false>,
-    /// prompt-sound <Name|off>, prompt-sound-repeat <0|5..55>.
+    /// prompt-sound <Name|off>, prompt-sound-repeat <0|5..55>,
+    /// ssh-unlock <0..86400> (seconds; 0 asks for every signature).
     Set {
         /// Setting name.
         name: String,

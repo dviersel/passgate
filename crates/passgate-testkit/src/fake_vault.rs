@@ -35,8 +35,10 @@ struct State {
 pub struct FakeVault {
     key: KeyCell,
     state: Mutex<State>,
-    /// Held for reading by creating an SSH key and by deleting.
+    /// Held for reading by creating an SSH key, by deleting and by logging out.
     writes: Arc<RwLock<()>>,
+    /// Held for reading by reading an item.
+    reads: Arc<RwLock<()>>,
 }
 
 impl FakeVault {
@@ -45,6 +47,7 @@ impl FakeVault {
         Self {
             key,
             writes: Arc::default(),
+            reads: Arc::default(),
             state: Mutex::new(State {
                 logged_in: false,
                 items: Vec::new(),
@@ -108,10 +111,16 @@ impl FakeVault {
         Ok(s)
     }
 
-    /// Makes SSH key creation and deletion wait, like a slow upstream,
+    /// Makes SSH key creation, deletion and logging out wait, like a slow upstream,
     /// until the guard is dropped.
     pub async fn hold_writes(&self) -> OwnedRwLockWriteGuard<()> {
         Arc::clone(&self.writes).write_owned().await
+    }
+
+    /// Makes reading an item wait, like a slow upstream, until the guard is
+    /// dropped.
+    pub async fn hold_reads(&self) -> OwnedRwLockWriteGuard<()> {
+        Arc::clone(&self.reads).write_owned().await
     }
 
     /// Titles of trashed items (test inspection).
@@ -128,6 +137,30 @@ impl FakeVault {
         let mut s = self.state.lock().await;
         let item = s.items.iter_mut().find(|i| i.id == id).expect("item to rename");
         title.clone_into(&mut item.title);
+    }
+
+    /// Trashes an item, as another Proton client would.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no item `id`.
+    pub async fn trash_item(&self, id: &str) {
+        let mut s = self.state.lock().await;
+        let at = s.items.iter().position(|i| i.id == id).expect("item to trash");
+        let item = s.items.remove(at);
+        s.trashed.push(item);
+    }
+
+    /// Changes the value of a field, as another Proton client would.
+    ///
+    /// # Panics
+    ///
+    /// Panics if there is no item `id` or it has no such field.
+    pub async fn change_field(&self, id: &str, field: &str, value: &str) {
+        let mut s = self.state.lock().await;
+        let item = s.items.iter_mut().find(|i| i.id == id).expect("item to change");
+        let field = item.fields.iter_mut().find(|f| f.0 == field).expect("field to change");
+        value.clone_into(&mut field.2);
     }
 }
 
@@ -184,6 +217,7 @@ impl VaultPort for FakeVault {
     }
 
     async fn logout(&self) -> Result<(), VaultError> {
+        let _open = self.writes.read().await;
         let mut s = self.state.lock().await;
         s.logged_in = false;
         s.items.clear();
@@ -217,6 +251,7 @@ impl VaultPort for FakeVault {
     }
 
     async fn read_item(&self, reference: &ItemRef) -> Result<Item, VaultError> {
+        let _open = self.reads.read().await;
         let mut s = self.unlocked().await?;
         let i = find(&mut s, reference)?;
         Ok(Item {

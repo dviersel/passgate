@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -42,6 +42,7 @@ pub struct FakeBackend {
     prompts: Arc<Mutex<Vec<String>>>,
     delay: Arc<Mutex<Duration>>,
     cancellations: Arc<AtomicUsize>,
+    patient: Arc<AtomicBool>,
 }
 
 impl FakeBackend {
@@ -54,6 +55,7 @@ impl FakeBackend {
             prompts: Arc::default(),
             delay: Arc::default(),
             cancellations: Arc::default(),
+            patient: Arc::default(),
         })
     }
 
@@ -65,6 +67,12 @@ impl FakeBackend {
     /// Makes the fake user take `d` to answer each prompt.
     pub fn set_delay(&self, d: Duration) {
         *self.delay.lock().expect("delay") = d;
+    }
+
+    /// From now on a prompt stays open until an answer is queued with
+    /// [`Self::script`], instead of being cancelled when there is none.
+    pub fn wait_for_answers(&self) {
+        self.patient.store(true, Ordering::SeqCst);
     }
 
     /// Prompts dismissed so far because they were cancelled.
@@ -106,10 +114,12 @@ impl FakeBackend {
                 return Err(ApprovalError::Timeout);
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+            let unanswered = self.patient.load(Ordering::SeqCst) && self.queue.lock().expect("queue").is_empty();
+            if left.is_zero() && !unanswered {
                 break;
             }
-            std::thread::sleep(left.min(Duration::from_millis(10)));
+            let slice = Duration::from_millis(if unanswered { 2 } else { 10 });
+            std::thread::sleep(if left.is_zero() { slice } else { left.min(slice) });
         }
         match self.next_action() {
             UserAction::Approve => Ok(()),

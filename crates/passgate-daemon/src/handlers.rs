@@ -43,6 +43,9 @@ pub(crate) fn denied(reason: DenyReason) -> Response {
         DenyReason::NotApproved => "not approved",
         DenyReason::Timeout => "approval timed out",
         DenyReason::UnidentifiedRequester => "cannot identify the requesting process",
+        DenyReason::ScreenLocked => "the screen is locked",
+        DenyReason::SshKeyUnavailable => "the SSH key is not available",
+        DenyReason::SshSession => "this SSH session may not use the key",
         DenyReason::InternalError => "denied because of an internal error (see daemon log)",
     };
     err(ErrorCode::Denied, msg)
@@ -223,8 +226,11 @@ impl Daemon {
                     .unwrap_or_default();
                 return Response::Policy(policy_info(&p));
             }
-            // Task 7 gives this unlocks to drop.
-            Request::SshLock => return Response::Ok,
+            // Ending unlocks only takes access away, so it needs no approval.
+            Request::SshLock => {
+                self.end_all_unlocks().await;
+                return Response::Ok;
+            }
             _ => {}
         }
         // Taken before the approval: a logout in between voids it.
@@ -267,7 +273,8 @@ impl Daemon {
                 if !self.c.vault.status().await.is_ok_and(|s| s.logged_in) {
                     return err(ErrorCode::NotLoggedIn, "not logged in; run `pgate login`");
                 }
-                if let Err(reason) = self.authorize(&req, conn).await {
+                let limit_as = req.requester.requester_key();
+                if let Err(reason) = self.authorize(&req, Some(&mut *conn), &limit_as).await {
                     return denied(reason);
                 }
                 match other {
@@ -369,8 +376,9 @@ impl Daemon {
         }
         let mut st = self.state.lock().await;
         st.policy = Some(next.clone());
-        // Existing grants were created under the old policy.
+        // Existing grants and unlocks were created under the old policy.
         st.grants.clear();
+        st.ssh.end_all();
         Response::Policy(policy_info(&next))
     }
 
@@ -391,7 +399,8 @@ impl Daemon {
         let prompt = prompt_for(req);
         let enrolled = self.c.keys.is_enrolled();
         let mode = if enrolled { ApprovalMode::UnlockKey } else { ApprovalMode::ConfirmOnly };
-        if let Err(reason) = self.fresh_approval(req, &prompt, mode, conn).await {
+        let limit_as = req.requester.requester_key();
+        if let Err(reason) = self.fresh_approval(&prompt, mode, Some(&mut *conn), &limit_as).await {
             return denied(self.deny(req, reason).await);
         }
         if !enrolled {
@@ -400,6 +409,8 @@ impl Daemon {
                 Ok(Ok(key)) => self.c.key_cell.set(key),
                 _ => return denied(self.deny(req, DenyReason::InternalError).await),
             }
+            // The keys that were offered under the old key are not any more.
+            self.end_all_unlocks().await;
             // A fresh key: nothing stored under the old one can be verified.
             self.audit.wipe();
             self.policy_store.wipe();
@@ -437,19 +448,22 @@ impl Daemon {
 
     async fn logout(&self, req: &AccessRequest, conn: &mut Conn) -> Response {
         let prompt = prompt_for(req);
+        let limit_as = req.requester.requester_key();
         let mut result = Err(DenyReason::InternalError);
         if self.c.keys.is_enrolled() {
-            result = self.fresh_approval(req, &prompt, ApprovalMode::UnlockKey, conn).await;
+            result = self.fresh_approval(&prompt, ApprovalMode::UnlockKey, Some(&mut *conn), &limit_as).await;
         }
         // A key that cannot be unwrapped any more (fingerprints changed,
         // corrupt file) must not lock the user out of logging out: a plain
         // biometric confirmation suffices because logout reveals nothing.
         if result == Err(DenyReason::InternalError) {
-            result = self.fresh_approval(req, &prompt, ApprovalMode::ConfirmOnly, conn).await;
+            result = self.fresh_approval(&prompt, ApprovalMode::ConfirmOnly, Some(conn), &limit_as).await;
         }
         if let Err(reason) = result {
             return denied(self.deny(req, reason).await);
         }
+        // Not after the remote logout, which may be slow or cut short.
+        self.end_all_unlocks().await;
         let remote = self.c.vault.logout().await;
         self.lock_now().await;
         let (keys, offered) = (Arc::clone(&self.c.keys), Arc::clone(&self.offered));

@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use passgate_backend_api::{KeyError, KeyGuard};
+use passgate_domain::KeyFingerprint;
 use passgate_ssh::parse_public;
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,13 @@ pub struct OfferedKey {
     pub vault_id: String,
     /// The item's upstream id.
     pub item_id: String,
+}
+
+impl OfferedKey {
+    /// The fingerprint of the public key, which every listed key has.
+    pub fn fingerprint(&self) -> Option<KeyFingerprint> {
+        parse_public(&self.public_key).ok().map(|p| KeyFingerprint(p.fingerprint))
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -89,10 +97,11 @@ impl OfferedKeys {
         wipe()
     }
 
-    /// Adds `key`, or replaces the entry of the same item. Refused if the
+    /// Adds `key`, or replaces the entry of the same item and returns the old
+    /// one. Refused if the
     /// list was cleared since `clears` was taken: the approval behind `key`
     /// belongs to what was cleared.
-    pub fn put(&self, key: OfferedKey, clears: u64) -> Result<(), KeyError> {
+    pub fn put(&self, key: OfferedKey, clears: u64) -> Result<Option<OfferedKey>, KeyError> {
         if parse_public(&key.public_key).is_err() {
             return Err(KeyError::Backend("not a supported SSH public key".into()));
         }
@@ -101,27 +110,37 @@ impl OfferedKeys {
             return Err(KeyError::Backend("the list of offered SSH keys was cleared by a logout".into()));
         }
         let mut keys = self.load()?;
+        let mut old = None;
         if let Some(at) = keys.iter().position(|k| k.item_id == key.item_id) {
-            keys[at] = key;
+            old = Some(std::mem::replace(&mut keys[at], key));
         } else if keys.len() < MAX_OFFERED_KEYS {
             keys.push(key);
         } else {
             return Err(KeyError::Backend(format!("no more than {MAX_OFFERED_KEYS} SSH keys can be offered")));
         }
+        self.save(keys)?;
+        Ok(old)
+    }
+
+    /// Gives the entry `known` the names its item has now. Does nothing if
+    /// the list no longer has exactly this entry, so that a key that was
+    /// removed in the meantime is not offered again.
+    pub fn rename(&self, known: &OfferedKey, title: String, vault: String) -> Result<(), KeyError> {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut keys = self.load()?;
+        let Some(entry) = keys.iter_mut().find(|k| *k == known) else { return Ok(()) };
+        (entry.title, entry.vault) = (title, vault);
         self.save(keys)
     }
 
-    /// Removes the entry of `item_id`; `false` if there was none.
-    pub fn remove(&self, item_id: &str) -> Result<bool, KeyError> {
+    /// Removes and returns the entry of `item_id`, if there is one.
+    pub fn remove(&self, item_id: &str) -> Result<Option<OfferedKey>, KeyError> {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         let mut keys = self.load()?;
-        let before = keys.len();
-        keys.retain(|k| k.item_id != item_id);
-        if keys.len() == before {
-            return Ok(false);
-        }
+        let Some(at) = keys.iter().position(|k| k.item_id == item_id) else { return Ok(None) };
+        let old = keys.remove(at);
         self.save(keys)?;
-        Ok(true)
+        Ok(Some(old))
     }
 
     /// The entry whose public key has the wire encoding `blob`.
@@ -221,7 +240,7 @@ mod tests {
         keys.put(entry("b", &public_line()), 0).unwrap();
         let mut renamed = entry("a", &line);
         renamed.title = "new title".into();
-        keys.put(renamed.clone(), 0).unwrap();
+        assert!(keys.put(renamed.clone(), 0).unwrap().unwrap() == entry("a", &line));
         let stored = OfferedKeys::new(guard.clone()).load().unwrap();
         assert_eq!(stored.len(), 2);
         assert!(stored[0] == renamed);
@@ -232,13 +251,30 @@ mod tests {
     #[test]
     fn remove_drops_only_that_item() {
         let (_, keys) = list();
-        keys.put(entry("a", &public_line()), 0).unwrap();
+        let line = public_line();
+        keys.put(entry("a", &line), 0).unwrap();
         keys.put(entry("b", &public_line()), 0).unwrap();
-        assert!(keys.remove("a").unwrap());
-        assert!(!keys.remove("a").unwrap());
+        assert!(keys.remove("a").unwrap().unwrap() == entry("a", &line));
+        assert!(keys.remove("a").unwrap().is_none());
         let left = keys.load().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].item_id, "b");
+    }
+
+    #[test]
+    fn rename_never_offers_a_removed_key_again() {
+        let (_, keys) = list();
+        let known = entry("a", &public_line());
+        keys.put(known.clone(), 0).unwrap();
+        keys.rename(&known, "new".into(), "Home".into()).unwrap();
+        let stored = keys.load().unwrap();
+        assert_eq!((stored[0].title.as_str(), stored[0].vault.as_str()), ("new", "Home"));
+        // The entry is not the one that was read any more.
+        keys.rename(&known, "newer".into(), "Home".into()).unwrap();
+        assert_eq!(keys.load().unwrap()[0].title, "new");
+        keys.remove("a").unwrap();
+        keys.rename(&known, "new".into(), "Home".into()).unwrap();
+        assert!(keys.load().unwrap().is_empty());
     }
 
     #[test]

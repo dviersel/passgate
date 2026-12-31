@@ -13,7 +13,8 @@ use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::Duration;
 
-use passgate_backend_api::{ClientIdentity, IdentifyError, PeerInfo};
+use passgate_backend_api::{IdentifyError, PeerInfo};
+use passgate_domain::DenyReason;
 use passgate_ssh::{
     AgentReply, AgentRequest, BindCheck, MAX_MESSAGE, Malformed, SessionBind, SignData, check_bind, classify,
     encode_reply, parse_public, parse_request,
@@ -129,7 +130,7 @@ impl Daemon {
     }
 
     /// Serves one connection until the client leaves or breaks the rules.
-    async fn serve_client(&self, stream: UnixStream) -> Result<(), Closed> {
+    async fn serve_client(self: &Arc<Self>, stream: UnixStream) -> Result<(), Closed> {
         let client = {
             let cred = stream.peer_cred()?;
             let peer = PeerInfo { fd: stream.as_fd(), pid: cred.pid(), uid: cred.uid() };
@@ -142,16 +143,21 @@ impl Daemon {
         while let Some(message) = self.next_message(&mut stream).await? {
             let reply = match parse_request(&message)? {
                 AgentRequest::List => self.list_identities().await,
-                AgentRequest::Sign { key_blob, data } => match binds.permitted(&key_blob, &data) {
-                    Some(what) => {
+                AgentRequest::Sign { key_blob, data } => {
+                    if let Some(what) = binds.permitted(&key_blob, &data) {
                         let work = self.sign_request(&client, &key_blob, &data, &what);
                         match while_connected(&mut stream, work).await {
                             Some(reply) => reply,
                             None => return Ok(()),
                         }
+                    } else {
+                        // Well-formed, so refused because of the binding.
+                        if let Ok(what) = classify(&data, &key_blob) {
+                            self.refuse_signature(&client, &key_blob, &what, DenyReason::SshSession).await;
+                        }
+                        AgentReply::Failure
                     }
-                    None => AgentReply::Failure,
-                },
+                }
                 AgentRequest::SessionBind(bind) => {
                     binds.add(bind)?;
                     AgentReply::Success
@@ -203,19 +209,6 @@ impl Daemon {
         };
         let identities = keys.iter().map(|k| parse_public(&k.public_key).map(|p| (p.blob, p.comment)));
         identities.collect::<Result<_, _>>().map_or(AgentReply::Failure, AgentReply::Identities)
-    }
-
-    /// Signs `data`, which was classified as `what`, with the offered key
-    /// `key_blob`. Refuses everything until signing is implemented.
-    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
-    pub(crate) async fn sign_request(
-        &self,
-        _client: &ClientIdentity,
-        _key_blob: &[u8],
-        _data: &[u8],
-        _what: &SignData,
-    ) -> AgentReply {
-        AgentReply::Failure
     }
 }
 

@@ -3,6 +3,8 @@
 //! The SSH agent socket: listing keys, and refusing everything it should.
 
 mod common;
+#[path = "ssh_agent/signing.rs"]
+mod signing;
 
 use std::path::Path;
 use std::process::Output;

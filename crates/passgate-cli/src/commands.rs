@@ -258,9 +258,13 @@ pub async fn run(cli: Cli) -> Result<(), Failure> {
                         })?,
                     )
                 }
+                "ssh-unlock" => PolicyChange::SshUnlock(
+                    value.parse().map_err(|_| Failure::bad_request("ssh-unlock expects seconds (0..86400)"))?,
+                ),
                 _ => {
                     return Err(Failure::bad_request(
-                        "unknown setting; use grant-ttl, allow-run, allow-writes, prompt-sound or prompt-sound-repeat",
+                        "unknown setting; use grant-ttl, allow-run, allow-writes, prompt-sound, prompt-sound-repeat \
+                         or ssh-unlock",
                     ));
                 }
             };

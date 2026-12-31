@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use passgate_backend_api::{ClientIdentity, IdentifyError, KeyCell, KeyGuard};
-use passgate_backend_fake::{FakeBackend, FakePeerIdentifier, UserAction};
+use passgate_backend_fake::{FakeBackend, FakePeerIdentifier, FakeSession, UserAction};
 use passgate_daemon::clock::ManualClock;
 use passgate_daemon::policy_store::PolicyStore;
 use passgate_daemon::{Components, Daemon, SoundPlayer};
-use passgate_domain::{CodeSignature, Policy, ProcessIdentity, ProcessSummary};
+use passgate_domain::{CodeSignature, Policy, ProcessIdentity, ProcessSummary, Tab};
 use passgate_proto::{ClientMsg, DaemonMsg, ErrorCode, Request, Response, read_frame, write_frame};
 use passgate_testkit::FakeVault;
 use tokio::net::{UnixListener, UnixStream};
@@ -28,6 +28,11 @@ pub fn identity(pid: u32) -> ProcessIdentity {
             ProcessSummary { pid: 1, name: "launchd".into() },
         ],
     }
+}
+
+/// A terminal tab.
+pub fn tab(device: u32) -> Tab {
+    Tab::Terminal { device, leader_pid: 50 + device, leader_version: 1 }
 }
 
 /// Whether the system has `tool`; if not, says that a test part is skipped.
@@ -48,12 +53,30 @@ pub struct Harness {
     pub clock: ManualClock,
     pub vault: Arc<FakeVault>,
     pub daemon: Arc<Daemon>,
+    /// The login session: screen lock, sleep and closed tabs.
+    pub session: FakeSession,
+    /// The key cell the daemon and the vault share.
+    pub key_cell: KeyCell,
     /// Prompt sounds the daemon played (shared across restarts).
     #[cfg(feature = "insecure-dev")]
     pub sound: passgate_daemon::RecordingPlayer,
-    who: Arc<Mutex<Result<ProcessIdentity, IdentifyError>>>,
+    who: Who,
+    tab: Shared<Option<Tab>>,
     player: Arc<dyn SoundPlayer>,
     budgets: Budgets,
+}
+
+type Shared<T> = Arc<Mutex<T>>;
+type Who = Shared<Result<ProcessIdentity, IdentifyError>>;
+
+/// A started daemon.
+struct Running {
+    socket: PathBuf,
+    agent_socket: PathBuf,
+    vault: Arc<FakeVault>,
+    clock: ManualClock,
+    key_cell: KeyCell,
+    daemon: Arc<Daemon>,
 }
 
 /// The daemon's time limits.
@@ -108,8 +131,9 @@ impl Harness {
         let player: Arc<dyn SoundPlayer> = Arc::new(sound.clone());
         #[cfg(not(feature = "insecure-dev"))]
         let player: Arc<dyn SoundPlayer> = Arc::new(passgate_daemon::NoSound);
-        let (socket, agent_socket, vault, clock, daemon) =
-            Self::spawn_daemon(dir.path(), &backend, &who, &player, "pgated.sock", budgets);
+        let (session, tab) = (FakeSession::default(), Arc::default());
+        let running = Self::spawn_daemon(dir.path(), &backend, (&who, &tab), &player, &session, "pgated.sock", budgets);
+        let Running { socket, agent_socket, vault, clock, key_cell, daemon } = running;
         Self {
             dir,
             socket,
@@ -118,9 +142,12 @@ impl Harness {
             clock,
             vault,
             daemon,
+            session,
+            key_cell,
             #[cfg(feature = "insecure-dev")]
             sound,
             who,
+            tab,
             player,
             budgets,
         }
@@ -130,16 +157,17 @@ impl Harness {
     fn spawn_daemon(
         dir: &Path,
         backend: &FakeBackend,
-        who: &Arc<Mutex<Result<ProcessIdentity, IdentifyError>>>,
+        (who, tab): (&Who, &Shared<Option<Tab>>),
         player: &Arc<dyn SoundPlayer>,
+        session: &FakeSession,
         socket_name: &str,
         budgets: Budgets,
-    ) -> (PathBuf, PathBuf, Arc<FakeVault>, ManualClock, Arc<Daemon>) {
+    ) -> Running {
         let w = Arc::clone(who);
-        let client = Arc::clone(who);
+        let (client, tab) = (Arc::clone(who), Arc::clone(tab));
         let peers = FakePeerIdentifier::scripted(move |_| w.lock().unwrap().clone()).scripted_client(move |_| {
             let process = client.lock().unwrap().clone()?;
-            Ok(ClientIdentity { process, tab: None, program: None })
+            Ok(ClientIdentity { process, tab: tab.lock().unwrap().clone(), program: None })
         });
         let key_cell = KeyCell::new();
         let vault = Arc::new(FakeVault::seeded(key_cell.clone()));
@@ -149,9 +177,10 @@ impl Harness {
             keys: Arc::new(backend.clone()),
             peers: Arc::new(peers),
             vault: vault.clone(),
-            key_cell,
+            key_cell: key_cell.clone(),
             clock: Arc::new(clock.clone()),
             sound: Arc::clone(player),
+            session: Arc::new(session.clone()),
         };
         let daemon = Daemon::new(c, dir, true).unwrap();
         let daemon = daemon.with_approval_timeout(budgets.approval).with_request_timeout(budgets.request);
@@ -164,17 +193,19 @@ impl Harness {
         let agent_socket = dir.join(socket_name.replace("pgated", "agent"));
         let listener = UnixListener::bind(&agent_socket).unwrap();
         tokio::spawn(Arc::clone(&daemon).serve_agent(listener));
-        (socket, agent_socket, vault, clock, daemon)
+        Running { socket, agent_socket, vault, clock, key_cell, daemon }
     }
 
     /// Simulates the daemon being killed and restarted by launchd: a new
     /// daemon on the same state directory and backend, nothing in memory.
     pub fn restart(&mut self) {
         let name = format!("pgated-{}.sock", self.dir.path().read_dir().unwrap().count());
-        let (socket, agent_socket, vault, clock, daemon) =
-            Self::spawn_daemon(self.dir.path(), &self.backend, &self.who, &self.player, &name, self.budgets);
-        (self.socket, self.agent_socket) = (socket, agent_socket);
-        (self.vault, self.clock, self.daemon) = (vault, clock, daemon);
+        let who = (&self.who, &self.tab);
+        let running =
+            Self::spawn_daemon(self.dir.path(), &self.backend, who, &self.player, &self.session, &name, self.budgets);
+        (self.socket, self.agent_socket) = (running.socket, running.agent_socket);
+        (self.vault, self.clock, self.daemon) = (running.vault, running.clock, running.daemon);
+        self.key_cell = running.key_cell;
     }
 
     pub fn state_dir(&self) -> &Path {
@@ -184,6 +215,11 @@ impl Harness {
     /// Next requests come from process `pid`.
     pub fn as_pid(&self, pid: u32) {
         *self.who.lock().unwrap() = Ok(identity(pid));
+    }
+
+    /// Next connections come from `tab`.
+    pub fn in_tab(&self, tab: Option<Tab>) {
+        *self.tab.lock().unwrap() = tab;
     }
 
     pub fn identify_fails(&self) {

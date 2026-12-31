@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use assert_cmd::Command;
 use passgate_backend_api::{KeyCell, KeyGuard};
-use passgate_backend_fake::{FakeBackend, FakePeerIdentifier};
+use passgate_backend_fake::{FakeBackend, FakePeerIdentifier, FakeSession};
 use passgate_daemon::clock::SystemClock;
 use passgate_daemon::policy_store::PolicyStore;
 use passgate_daemon::{Components, Daemon};
@@ -39,6 +39,7 @@ impl Env {
             key_cell,
             clock: Arc::new(SystemClock::default()),
             sound: Arc::new(passgate_daemon::NoSound),
+            session: Arc::new(FakeSession::default()),
         };
         let daemon = Arc::new(Daemon::new(c, dir.path(), true).unwrap());
         let socket = dir.path().join("pgated.sock");
@@ -682,4 +683,20 @@ fn policy_show_includes_ssh_unlock() {
     let out = e.pgate().args(["policy", "show", "--json"]).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["ssh_unlock_secs"], 28800);
+}
+
+#[test]
+fn policy_set_ssh_unlock() {
+    let e = Env::start();
+    e.pgate().args(["policy", "set", "ssh-unlock", "8h"]).assert().code(8);
+    e.pgate().args(["policy", "set", "ssh-unlock", "86401"]).assert().code(8);
+    assert_eq!(e.prompt_count(), 0, "invalid values are rejected before prompting");
+    e.user("approve");
+    e.pgate()
+        .args(["policy", "set", "ssh-unlock", "0"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ssh-unlock           0 s\n"));
+    let unknown = e.pgate().args(["policy", "set", "nope", "1"]).assert().code(8);
+    assert!(String::from_utf8_lossy(&unknown.get_output().stderr).contains("ssh-unlock"));
 }

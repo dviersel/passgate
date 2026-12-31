@@ -75,10 +75,10 @@ fn check_names(vault: &str, title: &str) -> Result<(), Response> {
 }
 
 /// Counts as a request in progress, so that the local key is kept.
-struct Active(Arc<Daemon>);
+pub(super) struct Active(Arc<Daemon>);
 
 impl Active {
-    fn new(daemon: Arc<Daemon>) -> Self {
+    pub(super) fn new(daemon: Arc<Daemon>) -> Self {
         daemon.active.fetch_add(1, Ordering::SeqCst);
         Self(daemon)
     }
@@ -171,7 +171,6 @@ fn info(title: String, vault: String, public: PublicKeyLine) -> SshKeyInfo {
         algorithm: public.algorithm,
         fingerprint: public.fingerprint,
         public_key: public.line,
-        // Task 7 adds unlocks.
         unlocked_here: false,
     }
 }
@@ -191,7 +190,7 @@ fn select_vault(vaults: Vec<VaultInfo>, selector: &str) -> Result<VaultInfo, Res
 
 impl Daemon {
     /// Runs `f` on the list of offered keys, off the async runtime.
-    async fn with_offered<T: Send + 'static>(
+    pub(super) async fn with_offered<T: Send + 'static>(
         &self,
         f: impl FnOnce(&OfferedKeys) -> Result<T, passgate_backend_api::KeyError> + Send + 'static,
     ) -> Result<T, String> {
@@ -200,6 +199,24 @@ impl Daemon {
             Ok(r) => r.map_err(|e| e.to_string()),
             Err(_) => Err("cannot reach the list of offered SSH keys".into()),
         }
+    }
+
+    /// Changes the list with `change`, which returns the entry it displaced,
+    /// and ends the unlocks of that key. Both are done even if the request is
+    /// given up halfway.
+    async fn withdraw_with(
+        self: &Arc<Self>,
+        change: impl FnOnce(&OfferedKeys) -> Result<Option<OfferedKey>, passgate_backend_api::KeyError> + Send + 'static,
+    ) -> Result<bool, String> {
+        let me = Arc::clone(self);
+        let work = async move {
+            let displaced = me.with_offered(change).await?;
+            if let Some(old) = &displaced {
+                me.end_unlocks_of(old).await;
+            }
+            Ok(displaced.is_some())
+        };
+        tokio::spawn(work).await.unwrap_or_else(|_| Err("cannot change the list of offered SSH keys".into()))
     }
 
     /// Runs an approved write and its list update to the end, whether or
@@ -246,7 +263,7 @@ impl Daemon {
             SshJob::WritesDisabled => return denied(DenyReason::WritesDisabled),
             SshJob::Add(reference) => self.add_ssh_key(&reference, clears).await,
             SshJob::Remove(reference) => self.remove_ssh_key(&reference).await,
-            SshJob::List => self.list_ssh_keys().await,
+            SshJob::List => self.list_ssh_keys(conn).await,
         };
         served.unwrap_or_else(|refused| refused)
     }
@@ -294,7 +311,7 @@ impl Daemon {
         Ok(Response::SshKey(Box::new(info(title, vault.name, public))))
     }
 
-    async fn add_ssh_key(&self, reference: &ItemRef, clears: u64) -> Result<Response, Response> {
+    async fn add_ssh_key(self: &Arc<Self>, reference: &ItemRef, clears: u64) -> Result<Response, Response> {
         let item = self.c.vault.read_item(reference).await.map_err(|e| vault_err(&e))?;
         if item.kind != "ssh_key" {
             return Err(bad(format!("\"{}\" is not an SSH key item", reference.item())));
@@ -316,11 +333,16 @@ impl Daemon {
             vault_id: vault.id,
             item_id: item.id.clone(),
         };
-        self.with_offered(move |o| o.put(entry, clears)).await.map_err(|e| err(ErrorCode::Internal, e))?;
+        // An unlock goes on if the same key is offered again.
+        let put = move |o: &OfferedKeys| {
+            let new = entry.fingerprint();
+            Ok(o.put(entry, clears)?.filter(|old| old.fingerprint() != new))
+        };
+        self.withdraw_with(put).await.map_err(|e| err(ErrorCode::Internal, e))?;
         Ok(Response::SshKey(Box::new(info(item.title.clone(), vault.name, public))))
     }
 
-    async fn remove_ssh_key(&self, reference: &ItemRef) -> Result<Response, Response> {
+    async fn remove_ssh_key(self: &Arc<Self>, reference: &ItemRef) -> Result<Response, Response> {
         let internal = |e: String| err(ErrorCode::Internal, e);
         let keys = self.with_offered(OfferedKeys::load).await.map_err(internal)?;
         let ids: BTreeSet<String> = keys
@@ -340,17 +362,20 @@ impl Daemon {
                 ));
             }
         };
-        self.with_offered(move |o| o.remove(&id)).await.map_err(internal)?;
+        self.withdraw_with(move |o| o.remove(&id)).await.map_err(internal)?;
         Ok(Response::Ok)
     }
 
-    async fn list_ssh_keys(&self) -> Result<Response, Response> {
+    async fn list_ssh_keys(&self, conn: &Conn) -> Result<Response, Response> {
+        let tab = self.tab_of(conn);
         let keys = self.with_offered(OfferedKeys::load).await.map_err(|e| err(ErrorCode::Internal, e))?;
+        let unlocked = self.unlocked_in(tab.as_ref(), &keys).await;
         let listed = keys
             .into_iter()
-            .map(|k| {
+            .zip(unlocked)
+            .map(|(k, unlocked_here)| {
                 let public = parse_public(&k.public_key).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-                Ok(info(k.title, k.vault, public))
+                Ok(SshKeyInfo { unlocked_here, ..info(k.title, k.vault, public) })
             })
             .collect::<Result<_, Response>>()?;
         Ok(Response::SshKeys(listed))
@@ -398,7 +423,7 @@ impl Daemon {
                 return vault_err(&e);
             }
             let id = item.id;
-            match me.with_offered(move |o| o.remove(&id)).await {
+            match me.withdraw_with(move |o| o.remove(&id)).await {
                 Ok(_) => Response::Ok,
                 Err(e) => still_offered(&e),
             }

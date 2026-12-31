@@ -28,7 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use passgate_backend_api::{ApprovalBackend, KeyCell, KeyGuard, PeerIdentifier, PeerInfo, VaultPort};
+use passgate_backend_api::{ApprovalBackend, KeyCell, KeyGuard, PeerIdentifier, PeerInfo, SessionMonitor, VaultPort};
 use passgate_domain::{CancellationLimiter, GrantSet, Policy};
 use passgate_proto::{ClientMsg, ErrorCode, Response};
 use tokio::net::UnixListener;
@@ -40,6 +40,7 @@ use crate::clock::Clock;
 use crate::conn::{Conn, REQUEST_READ_TIMEOUT};
 use crate::policy_store::PolicyStore;
 use crate::ssh::offered::OfferedKeys;
+use crate::ssh::signing::{Approvals, SshState};
 
 /// Total time budget for one connection (login gets [`LOGIN_TIMEOUT`]).
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -69,6 +70,8 @@ pub struct Components {
     pub clock: Arc<dyn Clock>,
     /// Plays the prompt sound (notification only; never affects a decision).
     pub sound: Arc<dyn SoundPlayer>,
+    /// Notices a locked screen, a sleep or a closed tab (INV-4).
+    pub session: Arc<dyn SessionMonitor>,
 }
 
 /// Mutable daemon state.
@@ -81,6 +84,8 @@ pub(crate) struct State {
     pub pending_audit: Vec<passgate_domain::AuditEvent>,
     /// Buffered events dropped because the buffer was full.
     pub audit_dropped: u64,
+    /// SSH unlocks and the keys they keep in memory.
+    pub ssh: SshState,
 }
 
 /// The daemon.
@@ -91,6 +96,12 @@ pub struct Daemon {
     pub(crate) audit: AuditLog,
     /// The one list of offered SSH keys: changes are atomic within it.
     pub(crate) offered: Arc<OfferedKeys>,
+    /// Approvals of SSH signatures that later requests can wait for. Locked
+    /// only while [`State`] is, or alone; never across an await.
+    pub(crate) ssh_approvals: Approvals,
+    /// Held while looking at the login session, so that an older look never
+    /// replaces a newer one.
+    pub(crate) session_look: Mutex<()>,
     pub(crate) prompt_gate: Semaphore,
     pub(crate) waiting: AtomicUsize,
     /// Requests currently being served; the key is kept while > 0.
@@ -132,7 +143,10 @@ impl Daemon {
                 policy: None,
                 pending_audit: Vec::new(),
                 audit_dropped: 0,
+                ssh: SshState::default(),
             }),
+            ssh_approvals: Approvals::default(),
+            session_look: Mutex::new(()),
             policy_store: PolicyStore::new(state_dir),
             audit: AuditLog::new(state_dir),
             prompt_gate: Semaphore::new(1),
