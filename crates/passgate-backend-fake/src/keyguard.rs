@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use std::fs;
+use std::sync::atomic::Ordering;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -93,7 +94,9 @@ impl KeyGuard for FakeBackend {
     }
 
     fn offered_ssh_keys(&self) -> Result<Option<Vec<u8>>, KeyError> {
-        match fs::read(self.dir.join(SSH_KEYS_FILE)) {
+        let data = fs::read(self.dir.join(SSH_KEYS_FILE));
+        self.list_reads.fetch_add(1, Ordering::SeqCst);
+        match data {
             Ok(data) => Ok(Some(data)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(KeyError::Backend(e.to_string())),

@@ -16,6 +16,17 @@ struct Script {
     locked: bool,
     slept: Duration,
     dead: Vec<Tab>,
+    hanging: bool,
+    looks: usize,
+}
+
+/// Makes looking at the session hang until dropped.
+pub struct Hang(FakeSession);
+
+impl Drop for Hang {
+    fn drop(&mut self) {
+        self.0.script().hanging = false;
+    }
 }
 
 impl FakeSession {
@@ -40,6 +51,18 @@ impl FakeSession {
         self.script().unknown = true;
     }
 
+    /// Makes [`SessionMonitor::state`] hang until the guard is dropped.
+    #[must_use]
+    pub fn hang(&self) -> Hang {
+        self.script().hanging = true;
+        Hang(self.clone())
+    }
+
+    /// How often the state was asked for.
+    pub fn looks(&self) -> usize {
+        self.script().looks
+    }
+
     /// Closes `tab`.
     pub fn kill_tab(&self, tab: Tab) {
         self.script().dead.push(tab);
@@ -48,6 +71,10 @@ impl FakeSession {
 
 impl SessionMonitor for FakeSession {
     fn state(&self) -> Option<SessionState> {
+        self.script().looks += 1;
+        while self.script().hanging {
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let script = self.script();
         (!script.unknown).then_some(SessionState { locked: script.locked, slept: script.slept })
     }

@@ -44,8 +44,10 @@ use crate::ssh::signing::{Approvals, SshState};
 
 /// Total time budget for one connection (login gets [`LOGIN_TIMEOUT`]).
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(90);
-/// Time an approved SSH key write and its list update may take. They run
-/// apart from the connection, which may give up before they are done.
+/// Time an approved SSH key write with its list update, or the read of an SSH
+/// key to sign with, may take. They run apart from the connection, which may
+/// give up before they are done. Only meant for an operation that hangs:
+/// cutting off a slow one could lose a renewed session token.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Time budget for a login connection (web login polls up to 10 minutes).
 pub const LOGIN_TIMEOUT: Duration = Duration::from_mins(11);
@@ -100,8 +102,13 @@ pub struct Daemon {
     /// only while [`State`] is, or alone; never across an await.
     pub(crate) ssh_approvals: Approvals,
     /// Held while looking at the login session, so that an older look never
-    /// replaces a newer one.
-    pub(crate) session_look: Mutex<()>,
+    /// replaces a newer one. `true` while a look hangs.
+    pub(crate) session_look: Mutex<bool>,
+    /// Goes with the thread that looks, so that only one can hang.
+    pub(crate) look_slot: Arc<Semaphore>,
+    /// Counts SSH signing prompts of all tabs that were shown and not
+    /// approved. Never locked across an await.
+    pub(crate) ssh_prompts: std::sync::Mutex<CancellationLimiter>,
     pub(crate) prompt_gate: Semaphore,
     pub(crate) waiting: AtomicUsize,
     /// Requests currently being served; the key is kept while > 0.
@@ -112,7 +119,8 @@ pub struct Daemon {
     pub(crate) approval_timeout: Duration,
     /// Time budget of a connection; [`CONNECTION_TIMEOUT`] by default.
     request_timeout: Duration,
-    /// Time budget of an approved SSH key write; [`WRITE_TIMEOUT`] by default.
+    /// Time budget of an approved SSH key write or read; [`WRITE_TIMEOUT`] by
+    /// default.
     pub(crate) write_timeout: Duration,
     /// Time a client of the agent socket has to finish a started message;
     /// [`ssh::agent::MESSAGE_TIMEOUT`] by default.
@@ -120,6 +128,8 @@ pub struct Daemon {
     /// Time a connection to the agent socket may stay open between messages;
     /// [`ssh::agent::IDLE_TIMEOUT`] by default.
     pub(crate) agent_idle_timeout: Duration,
+    /// Audit events kept while locked; [`access::MAX_PENDING_AUDIT`] by default.
+    pub(crate) audit_buffer: usize,
     /// One key is opened at a time: the derivation is slow and cannot be
     /// cancelled, and prompts need the same blocking threads.
     pub(crate) derivation: Arc<Semaphore>,
@@ -146,7 +156,9 @@ impl Daemon {
                 ssh: SshState::default(),
             }),
             ssh_approvals: Approvals::default(),
-            session_look: Mutex::new(()),
+            session_look: Mutex::new(false),
+            look_slot: Arc::new(Semaphore::new(1)),
+            ssh_prompts: std::sync::Mutex::new(CancellationLimiter::for_all_ssh_prompts()),
             policy_store: PolicyStore::new(state_dir),
             audit: AuditLog::new(state_dir),
             prompt_gate: Semaphore::new(1),
@@ -158,6 +170,7 @@ impl Daemon {
             write_timeout: WRITE_TIMEOUT,
             agent_message_timeout: ssh::agent::MESSAGE_TIMEOUT,
             agent_idle_timeout: ssh::agent::IDLE_TIMEOUT,
+            audit_buffer: access::MAX_PENDING_AUDIT,
             derivation: Arc::new(Semaphore::new(1)),
         })
     }
@@ -179,11 +192,19 @@ impl Daemon {
         self
     }
 
-    /// Sets the time an approved SSH key write may take (default
+    /// Sets the time an approved SSH key write or read may take (default
     /// [`WRITE_TIMEOUT`]).
     #[must_use]
     pub fn with_write_timeout(mut self, d: Duration) -> Self {
         self.write_timeout = d;
+        self
+    }
+
+    /// Sets how many audit events are kept while locked (default
+    /// [`access::MAX_PENDING_AUDIT`]).
+    #[must_use]
+    pub fn with_audit_buffer(mut self, events: usize) -> Self {
+        self.audit_buffer = events;
         self
     }
 

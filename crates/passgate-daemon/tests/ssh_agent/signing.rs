@@ -465,22 +465,261 @@ async fn inv11_prompt_is_dismissed_when_nobody_waits() {
         h.user(UserAction::Approve);
         assert!(sign(&h, &key, &login(&key, "git")).await.is_some());
         assert_eq!(h.prompts(), before + 2);
-        assert!(audit(&h).await.iter().any(|l| l.contains("NotApproved") && l.contains("login as git")));
+        assert!(audit(&h).await.iter().any(|l| l.contains("ClientGone") && l.contains("login as git")));
     }
 }
 
+/// Sends a login request on a connection of its own and does not wait.
+async fn send_login(h: &Harness, key: &[u8]) -> Client {
+    let mut client = connect(h).await;
+    client.0.write_all(&string(&sign_request(key, &login(key, "git")))).await.unwrap();
+    client
+}
+
+/// Cutting off the read could lose a session token that Proton just renewed.
 #[tokio::test(flavor = "multi_thread")]
-async fn inv2_nothing_is_kept_when_the_client_leaves_during_the_read() {
+async fn inv2_approved_read_finishes_but_nothing_is_kept_when_the_client_left() {
     let (h, key) = with_key().await;
     let reads = h.vault.hold_reads().await;
+    let finished = h.vault.reads_finished();
     h.user(UserAction::Approve);
-    let mut client = connect(&h).await;
-    client.0.write_all(&string(&sign_request(&key, &login(&key, "git")))).await.unwrap();
-    until("approved", || h.key_cell.is_unlocked()).await;
+    let client = send_login(&h, &key).await;
+    until("the read", || h.vault.reads_started() == finished + 1).await;
     drop(client);
-    until("the local key is dropped", || !h.key_cell.is_unlocked()).await;
+    // Time for the daemon to notice, if it did cut the read off.
+    let ticks = h.session.looks();
+    until("a housekeeping tick", || h.session.looks() >= ticks + 2).await;
+    assert!(h.key_cell.is_unlocked(), "the read still needs the local key");
     drop(reads);
+    until("the read finishes", || h.vault.reads_finished() == finished + 1).await;
+    until("the local key is dropped", || !h.key_cell.is_unlocked()).await;
     assert_prompts(&h, &key, "no unlock").await;
+    let gone = audit(&h).await.iter().filter(|l| l.contains("ClientGone")).count();
+    assert_eq!(gone, 1);
+}
+
+#[cfg(feature = "insecure-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_client_can_join_during_the_read_of_one_that_left() {
+    let (h, key) = with_key().await;
+    let reads = h.vault.hold_reads().await;
+    let started = h.vault.reads_started();
+    h.user(UserAction::Approve);
+    let before = h.prompts();
+    let client = send_login(&h, &key).await;
+    until("the read", || h.vault.reads_started() == started + 1).await;
+    drop(client);
+    until("nobody waits", || h.daemon.ssh_waiting() == 0).await;
+    let joined = start_sign(&h, &key, &login(&key, "git")).await;
+    until("one waits", || h.daemon.ssh_waiting() == 1).await;
+    drop(reads);
+    assert!(joined.await.unwrap().is_some());
+    assert_eq!(h.prompts(), before + 1);
+}
+
+/// Shows a prompt for a login and leaves before it is answered.
+async fn leave_at_the_prompt(h: &Harness, key: &[u8]) {
+    let (prompts, dismissed) = (h.prompts(), h.backend.cancellations());
+    let client = send_login(h, key).await;
+    until("the prompt", || h.prompts() == prompts + 1).await;
+    drop(client);
+    until("the prompt is dismissed", || h.backend.cancellations() == dismissed + 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_and_reconnecting_does_not_prompt_for_ever() {
+    let (h, key) = unlocked().await;
+    h.backend.wait_for_answers();
+    h.in_tab(Some(tab(2)));
+    for _ in 0..9 {
+        leave_at_the_prompt(&h, &key).await;
+    }
+    // A few times Ctrl-C blocks nothing.
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &key, &sshsig("file")).await.is_some());
+    leave_at_the_prompt(&h, &key).await;
+
+    for other in [Some(tab(2)), Some(tab(3)), None] {
+        h.in_tab(other);
+        assert_refused(&h, &key, &login(&key, "git"), "ten prompts in 300 s").await;
+    }
+    h.in_tab(Some(tab(1)));
+    assert_covered(&h, &key, "an unlock keeps working").await;
+    assert_eq!(value(&approved(&h, get("pass://Test/Github/username")).await), "octocat", "pgate is not affected");
+    assert_eq!(audit(&h).await.iter().filter(|l| l.contains("RateLimited")).count(), 3);
+
+    h.in_tab(Some(tab(2)));
+    h.clock.advance(Duration::from_secs(299));
+    assert_refused(&h, &key, &login(&key, "git"), "still within 300 s").await;
+    h.clock.advance(Duration::from_secs(1));
+    assert_prompts(&h, &key, "after 300 s").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_tab_per_request_does_not_escape_the_limit() {
+    let (h, key) = with_key().await;
+    for n in 0..10 {
+        h.in_tab(Some(tab(n + 10)));
+        let before = h.prompts();
+        h.user(if n % 2 == 0 { UserAction::Cancel } else { UserAction::Ignore });
+        assert_eq!(sign(&h, &key, &login(&key, "git")).await, None);
+        assert_eq!(h.prompts(), before + 1, "prompt {n}");
+    }
+    h.in_tab(Some(tab(99)));
+    assert_refused(&h, &key, &login(&key, "git"), "a new tab").await;
+}
+
+#[cfg(feature = "insecure-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_prompts_are_not_shown_after_the_third_cancel() {
+    let h = Harness::start().await;
+    let mut keys = Vec::new();
+    for title in ["a", "b", "c", "d"] {
+        keys.push(blob(&offer(&h, title).await));
+    }
+    h.in_tab(Some(tab(1)));
+    h.backend.wait_for_answers();
+    let before = h.prompts();
+    let mut asked = Vec::new();
+    for key in &keys {
+        asked.push(start_sign(&h, key, &login(key, "git")).await);
+    }
+    until("all four wait", || h.daemon.ssh_waiting() == 4).await;
+    for n in 1..=3 {
+        until("the next prompt", || h.prompts() == before + n).await;
+        h.user(UserAction::Cancel);
+    }
+    for signature in asked {
+        assert_eq!(signature.await.unwrap(), None);
+    }
+    assert_eq!(h.prompts(), before + 3);
+}
+
+#[cfg(feature = "insecure-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_prompt_is_not_shown_on_a_locked_screen() {
+    let (h, key) = with_key().await;
+    let h = std::sync::Arc::new(h);
+    h.backend.wait_for_answers();
+    let before = h.prompts();
+    let first = tokio::spawn({
+        let h = std::sync::Arc::clone(&h);
+        async move { h.call(get("pass://Test/Github/username")).await }
+    });
+    until("the first prompt", || h.prompts() == before + 1).await;
+    let queued = start_sign(&h, &key, &login(&key, "git")).await;
+    until("queued", || h.daemon.ssh_waiting() == 1).await;
+    h.session.set_locked(true);
+    h.user(UserAction::Cancel);
+    assert!(is_denied(&first.await.unwrap()));
+    assert_eq!(queued.await.unwrap(), None);
+    assert_eq!(h.prompts(), before + 1);
+    h.session.set_locked(false);
+    assert!(audit(&h).await.iter().any(|l| l.contains("ScreenLocked")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hanging_session_look_ends_unlocks_and_blocks_one_thread() {
+    let (h, key) = unlocked().await;
+    let hang = h.session.hang();
+    let looks = h.session.looks();
+    for _ in 0..3 {
+        h.daemon.housekeeping().await;
+    }
+    // Unknown state: a prompt that promises nothing, without a long wait.
+    let before = h.prompts();
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &key, &login(&key, "git")).await.is_some());
+    assert_eq!(h.prompts(), before + 1);
+    assert!(!last_prompt(&h).contains("for up to"), "{}", last_prompt(&h));
+    assert!(h.session.looks() <= looks + 1, "one look hangs, no more are started");
+    drop(hang);
+    let known = async {
+        loop {
+            h.user(UserAction::Approve);
+            assert!(sign(&h, &key, &login(&key, "git")).await.is_some());
+            if last_prompt(&h).contains("for up to 8 h") {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, known).await.expect("looks again once the old look ends");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inv12_unlock_does_not_serve_when_the_audit_buffer_is_full() {
+    let budgets = Budgets { audit_buffer: 3, ..Budgets::default() };
+    let h = Harness::start_with_budgets(Some(Policy::default()), budgets).await;
+    let key = blob(&offer(&h, "laptop").await);
+    h.in_tab(Some(tab(1)));
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &key, &login(&key, "user-0")).await.is_some());
+    for n in 1..=3 {
+        assert!(sign(&h, &key, &login(&key, &format!("user-{n}"))).await.is_some());
+    }
+    let before = h.prompts();
+    h.user(UserAction::Cancel);
+    assert_eq!(sign(&h, &key, &login(&key, "refused")).await, None);
+    assert_eq!(h.prompts(), before + 1, "full: asks again");
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &key, &login(&key, "user-4")).await.is_some());
+    assert_eq!(h.prompts(), before + 2);
+    assert_covered(&h, &key, "written out, so the unlock serves again").await;
+    let lines = audit(&h).await;
+    for n in 0..=4 {
+        let user = format!("login as user-{n} ");
+        assert_eq!(lines.iter().filter(|l| l.contains(&user)).count(), 1, "{user}: {lines:?}");
+    }
+}
+
+#[cfg(feature = "insecure-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn inv11_panicking_approval_denies_everyone_and_blocks_nobody() {
+    let (h, key) = with_key().await;
+    h.backend.wait_for_answers();
+    h.vault.panic_on_next_read();
+    let first = start_sign(&h, &key, &login(&key, "git")).await;
+    let second = start_sign(&h, &key, &git_data()).await;
+    until("both wait", || h.daemon.ssh_waiting() == 2).await;
+    h.user(UserAction::Approve);
+    assert_eq!(first.await.unwrap(), None);
+    assert_eq!(second.await.unwrap(), None);
+    until("the local key is dropped", || !h.key_cell.is_unlocked()).await;
+    h.user(UserAction::Approve);
+    assert!(sign(&h, &key, &login(&key, "git")).await.is_some());
+    assert!(audit(&h).await.iter().filter(|l| l.contains("InternalError")).count() >= 2);
+}
+
+/// The key is removed after the signing approval found it on the list, but
+/// before it signs.
+#[tokio::test(flavor = "multi_thread")]
+async fn inv11_no_signature_when_the_key_is_removed_at_the_last_moment() {
+    let (h, key) = with_key().await;
+    let h = std::sync::Arc::new(h);
+    // The delete is approved and about to happen.
+    let writes = h.vault.hold_writes().await;
+    let started = h.vault.writes_started();
+    h.user(UserAction::Approve);
+    let delete = tokio::spawn({
+        let h = std::sync::Arc::clone(&h);
+        async move { h.call(Request::Delete { reference: item("pass://Work/laptop") }).await }
+    });
+    until("the delete", || h.vault.writes_started() == started + 1).await;
+    // The signature is approved, too, and its item is being read.
+    let reads = h.vault.hold_reads().await;
+    let started = h.vault.reads_started();
+    h.user(UserAction::Approve);
+    let signature = start_sign(&h, &key, &login(&key, "git")).await;
+    until("the read", || h.vault.reads_started() == started + 1).await;
+    // It finds the key on the list, and stops at the look at the session.
+    let list_reads = h.backend.list_reads();
+    let hang = h.session.hang();
+    drop(reads);
+    until("the list is checked", || h.backend.list_reads() == list_reads + 1).await;
+    drop(writes);
+    assert!(matches!(delete.await.unwrap(), Response::Ok));
+    drop(hang);
+    assert_eq!(signature.await.unwrap(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -778,9 +1017,49 @@ async fn inv11_no_signature_after_a_logout_during_the_approval() {
     assert!(!during_the_read(&h, &key, logout).await);
 }
 
+/// The remote part of a logout can take long. Nothing approved before may
+/// still happen then.
+#[tokio::test(flavor = "multi_thread")]
+async fn inv11_approved_logout_voids_pending_approvals_at_once() {
+    let (h, key) = with_key().await;
+    let h = std::sync::Arc::new(h);
+    let new = SigningKey::generate_ed25519("other").unwrap();
+    h.with_local_key().await;
+    let pem = SecretValue::new(new.to_openssh().unwrap().as_str().to_owned());
+    h.vault.create_ssh_key("Work", "other", pem, "").await.unwrap();
+    h.key_cell.clear();
+    let list = h.backend.offered_ssh_keys().unwrap();
+
+    let reads = h.vault.hold_reads().await;
+    let started = h.vault.reads_started();
+    h.user(UserAction::Approve);
+    let signature = start_sign(&h, &key, &login(&key, "git")).await;
+    until("the first read", || h.vault.reads_started() == started + 1).await;
+    let call = |request| {
+        let h = std::sync::Arc::clone(&h);
+        tokio::spawn(async move { h.call(request).await })
+    };
+    h.user(UserAction::Approve);
+    let add = call(Request::SshAdd { reference: item("pass://Work/other") });
+    until("the second read", || h.vault.reads_started() == started + 2).await;
+
+    let writes = h.vault.hold_writes().await;
+    let started = h.vault.writes_started();
+    h.user(UserAction::Approve);
+    let logout = call(Request::Logout);
+    until("the remote logout", || h.vault.writes_started() == started + 1).await;
+    drop(reads);
+    assert_eq!(signature.await.unwrap(), None);
+    let added = add.await.unwrap();
+    assert!(matches!(added, Response::Error { .. }), "{added:?}");
+    assert!(h.backend.offered_ssh_keys().unwrap() == list, "nothing was offered");
+    drop(writes);
+    assert!(matches!(logout.await.unwrap(), Response::Ok));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_item_read_is_given_up() {
-    let budgets = Budgets { request: Duration::from_millis(300), ..Budgets::default() };
+    let budgets = Budgets { write: Duration::from_millis(300), ..Budgets::default() };
     let h = Harness::start_with_budgets(Some(Policy::default()), budgets).await;
     let key = blob(&offer(&h, "laptop").await);
     h.in_tab(Some(tab(1)));

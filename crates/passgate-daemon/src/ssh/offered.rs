@@ -56,7 +56,7 @@ pub struct OfferedKeys {
     guard: Arc<dyn KeyGuard>,
     /// Held from load to save, so that no change is lost.
     changing: Mutex<()>,
-    /// How often the list was cleared.
+    /// How often the list was cleared or a logout was approved.
     clears: AtomicU64,
 }
 
@@ -82,10 +82,16 @@ impl OfferedKeys {
         if valid { Ok(stored.keys) } else { Err(unreadable()) }
     }
 
-    /// How often the list was cleared. Take this before a request is
+    /// How often the list was cleared or a logout was approved. Take this before a request is
     /// approved and hand it to [`Self::put`].
     pub fn clears(&self) -> u64 {
         self.clears.load(Ordering::SeqCst)
+    }
+
+    /// Refuses every later change or signature that was approved before now,
+    /// ahead of [`Self::clear_with`].
+    pub fn void_approvals(&self) {
+        self.clears.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Runs `wipe` (which destroys or replaces the key, and with it the
@@ -93,7 +99,7 @@ impl OfferedKeys {
     /// the old list back.
     pub fn clear_with<T>(&self, wipe: impl FnOnce() -> T) -> T {
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
-        self.clears.fetch_add(1, Ordering::SeqCst);
+        self.void_approvals();
         wipe()
     }
 

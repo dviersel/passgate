@@ -43,6 +43,7 @@ pub(crate) fn denied(reason: DenyReason) -> Response {
         DenyReason::NotApproved => "not approved",
         DenyReason::Timeout => "approval timed out",
         DenyReason::UnidentifiedRequester => "cannot identify the requesting process",
+        DenyReason::ClientGone => "the client left",
         DenyReason::ScreenLocked => "the screen is locked",
         DenyReason::SshKeyUnavailable => "the SSH key is not available",
         DenyReason::SshSession => "this SSH session may not use the key",
@@ -400,7 +401,7 @@ impl Daemon {
         let enrolled = self.c.keys.is_enrolled();
         let mode = if enrolled { ApprovalMode::UnlockKey } else { ApprovalMode::ConfirmOnly };
         let limit_as = req.requester.requester_key();
-        if let Err(reason) = self.fresh_approval(&prompt, mode, Some(&mut *conn), &limit_as).await {
+        if let Err(reason) = self.fresh_approval(req, &prompt, mode, Some(&mut *conn), &limit_as).await {
             return denied(self.deny(req, reason).await);
         }
         if !enrolled {
@@ -451,18 +452,20 @@ impl Daemon {
         let limit_as = req.requester.requester_key();
         let mut result = Err(DenyReason::InternalError);
         if self.c.keys.is_enrolled() {
-            result = self.fresh_approval(&prompt, ApprovalMode::UnlockKey, Some(&mut *conn), &limit_as).await;
+            result = self.fresh_approval(req, &prompt, ApprovalMode::UnlockKey, Some(&mut *conn), &limit_as).await;
         }
         // A key that cannot be unwrapped any more (fingerprints changed,
         // corrupt file) must not lock the user out of logging out: a plain
         // biometric confirmation suffices because logout reveals nothing.
         if result == Err(DenyReason::InternalError) {
-            result = self.fresh_approval(&prompt, ApprovalMode::ConfirmOnly, Some(conn), &limit_as).await;
+            result = self.fresh_approval(req, &prompt, ApprovalMode::ConfirmOnly, Some(conn), &limit_as).await;
         }
         if let Err(reason) = result {
             return denied(self.deny(req, reason).await);
         }
-        // Not after the remote logout, which may be slow or cut short.
+        // Not after the remote logout, which may be slow or cut short: end the
+        // unlocks, and void what was approved earlier and is still going on.
+        self.offered.void_approvals();
         self.end_all_unlocks().await;
         let remote = self.c.vault.logout().await;
         self.lock_now().await;

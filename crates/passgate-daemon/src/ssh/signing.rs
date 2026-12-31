@@ -5,11 +5,13 @@
 //! There are two ways to a signature. Either a live unlock covers the key,
 //! the tab and the use: this is checked, and the signature made, under one
 //! lock of the daemon state. Or the user approves this very request
-//! ([`Daemon::approve_and_sign`]), which may store an unlock for the tab.
+//! ([`Daemon::run_approval`]), which may store an unlock for the tab.
 //!
 //! An approval runs in a task of its own, because several clients can wait
-//! for it and any of them may leave, also the one that started it. It is
-//! cancelled when nobody waits any more.
+//! for it and any of them may leave, also the one that started it. The prompt
+//! goes away when nobody waits any more. Once approved, the item is read to
+//! the end whoever waits, because Proton may renew the session meanwhile; the
+//! key is then dropped unused if nobody does.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::AsFd as _;
@@ -96,36 +98,55 @@ fn lock_approvals(approvals: &Approvals) -> MutexGuard<'_, BTreeMap<(KeyFingerpr
     approvals.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The place of an approval in [`Approvals`], given up on drop, also when
-/// its task panics.
-struct Listed {
+/// A running approval and those who wait for it. Its place in [`Approvals`] is
+/// given up on drop, also when its task panics.
+struct Approval {
     daemon: Arc<Daemon>,
     key: Option<(KeyFingerprint, Tab)>,
+    waiting: Waiting,
 }
 
-impl Listed {
-    /// Returns once nobody waits for the approval. It is not listed any more
-    /// then, so nobody can join it either.
-    async fn abandoned(&mut self, waiting: &Waiting) {
+impl Approval {
+    /// Whether nobody waits any more. If so, it is taken off the list, so
+    /// that nobody can join it either.
+    fn nobody_waits(&mut self) -> bool {
+        // Clients join under the same lock.
+        let mut approvals = lock_approvals(&self.daemon.ssh_approvals);
+        if self.waiting.receiver_count() > 0 {
+            return false;
+        }
+        if let Some(key) = self.key.take() {
+            approvals.remove(&key);
+        }
+        true
+    }
+
+    /// Returns once nobody waits any more.
+    async fn abandoned(&mut self) {
         loop {
-            waiting.closed().await;
-            // Clients join under the same lock.
-            let mut approvals = lock_approvals(&self.daemon.ssh_approvals);
-            if waiting.receiver_count() == 0 {
-                if let Some(key) = self.key.take() {
-                    approvals.remove(&key);
-                }
+            self.waiting.closed().await;
+            if self.nobody_waits() {
                 return;
             }
         }
     }
-}
 
-impl Drop for Listed {
-    fn drop(&mut self) {
+    fn unlist(&mut self) {
         if let Some(key) = self.key.take() {
             lock_approvals(&self.daemon.ssh_approvals).remove(&key);
         }
+    }
+
+    /// Ends the approval and tells everyone who waits.
+    fn finish(mut self, outcome: Outcome) {
+        self.unlist();
+        self.waiting.send_replace(Some(outcome));
+    }
+}
+
+impl Drop for Approval {
+    fn drop(&mut self) {
+        self.unlist();
     }
 }
 
@@ -172,20 +193,40 @@ impl Daemon {
     /// unknown (INV-11), else those that expired or whose tab is gone.
     /// Forgets the private keys that no unlock needs any more.
     pub(crate) async fn end_stale_unlocks(&self) {
-        let _in_order = self.session_look.lock().await;
-        let tabs: BTreeSet<Tab> = self.state.lock().await.ssh.unlocks.tabs().cloned().collect();
+        self.look_at_session(None).await;
+    }
+
+    /// [`Self::end_stale_unlocks`]; also tells whether `tab` still exists,
+    /// `false` when unsure.
+    async fn look_at_session(&self, tab: Option<&Tab>) -> bool {
+        let mut hangs = self.session_look.lock().await;
+        let mut tabs: BTreeSet<Tab> = self.state.lock().await.ssh.unlocks.tabs().cloned().collect();
+        tabs.extend(tab.cloned());
+        // A look that hangs keeps the slot: no other is started, and only the
+        // first one is waited for.
         let session = Arc::clone(&self.c.session);
-        let look = tokio::task::spawn_blocking(move || {
-            let seen = session.state();
-            let gone: Vec<Tab> = tabs.into_iter().filter(|tab| !session.tab_alive(tab)).collect();
-            (seen, gone)
-        });
-        // A look that hangs or panics tells nothing: all unlocks end.
-        let (seen, gone) = match timeout(LOOK_TIMEOUT, look).await {
-            Ok(Ok(seen)) => seen,
-            _ => (None, Vec::new()),
+        let look = async {
+            let slot = Arc::clone(&self.look_slot).acquire_owned().await.ok()?;
+            let look = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                let seen = session.state();
+                let gone: Vec<Tab> = tabs.into_iter().filter(|tab| !session.tab_alive(tab)).collect();
+                (seen, gone)
+            });
+            look.await.ok()
         };
+        let looked = if *hangs && self.look_slot.available_permits() == 0 {
+            None
+        } else {
+            let looked = timeout(LOOK_TIMEOUT, look).await;
+            *hangs = looked.is_err();
+            looked.ok().flatten()
+        };
+        // Hanging or panicking tells nothing: all unlocks end.
+        let alive = looked.as_ref().is_some_and(|(_, gone)| tab.is_some_and(|tab| !gone.contains(tab)));
+        let (seen, gone) = looked.unwrap_or_default();
         self.state.lock().await.ssh.observe(seen, &gone, self.c.clock.mono());
+        alive
     }
 
     /// Ends all unlocks and forgets their private keys.
@@ -202,13 +243,6 @@ impl Daemon {
             Some(fingerprint) => st.ssh.withdraw(&fingerprint),
             None => st.ssh.end_all(),
         }
-    }
-
-    /// Whether `tab` still exists; `false` when unsure.
-    async fn tab_alive(&self, tab: Tab) -> bool {
-        let session = Arc::clone(&self.c.session);
-        let look = tokio::task::spawn_blocking(move || session.tab_alive(&tab));
-        matches!(timeout(LOOK_TIMEOUT, look).await, Ok(Ok(true)))
     }
 
     /// The tab that `pgate` runs in, to show what is unlocked there. Nothing
@@ -318,14 +352,24 @@ impl Daemon {
                 }
             };
             let next = {
-                let st = self.state.lock().await;
-                let covered = st.ssh.unlocks.covers(&fingerprint, client.tab.as_ref(), &usage, self.c.clock.mono());
+                let mut st = self.state.lock().await;
+                // With a full audit buffer an unlock would push out records.
+                // A fresh approval writes them out instead (INV-12).
+                let recorded = st.pending_audit.len() < self.audit_buffer;
+                let covered =
+                    recorded && st.ssh.unlocks.covers(&fingerprint, client.tab.as_ref(), &usage, self.c.clock.mono());
                 if st.ssh.session.is_some_and(|s| s.locked) {
                     Next::Refuse(DenyReason::ScreenLocked)
                 } else if let Some(key) = st.ssh.keys.get(&fingerprint).filter(|_| covered) {
                     // Under the lock: once an unlock was ended, nothing is
                     // signed with it any more.
-                    Next::Signed(key.sign(data))
+                    let signed = key.sign(data);
+                    if signed.is_ok() {
+                        let via = AuditOutcome::Allowed { via: AllowVia::SshUnlock };
+                        let event = AuditEvent::for_request(&request(Some(&entry), 0), via, self.c.clock.wall());
+                        st.pending_audit.push(event);
+                    }
+                    Next::Signed(signed)
                 } else {
                     let may_unlock = client.tab.is_some() && usage.may_unlock() && st.ssh.session.is_some();
                     let unlock_secs = if may_unlock { policy_secs } else { 0 };
@@ -343,9 +387,7 @@ impl Daemon {
             };
             let refused = match next {
                 Next::Signed(Ok(signature)) => {
-                    let via = AuditOutcome::Allowed { via: AllowVia::SshUnlock };
-                    let request = request(Some(&entry), 0);
-                    self.audit_event(AuditEvent::for_request(&request, via, self.c.clock.wall())).await;
+                    self.flush_audit().await;
                     return Some(signature);
                 }
                 Next::Signed(Err(_)) => DenyReason::InternalError,
@@ -374,58 +416,60 @@ impl Daemon {
     /// a request finds one or the other.
     fn join_or_ask(self: &Arc<Self>, job: Job) -> Next {
         let (waiting, counted) = watch::channel(None);
-        let mut listed = Listed { daemon: Arc::clone(self), key: None };
+        let mut approval = Approval { daemon: Arc::clone(self), key: None, waiting };
         if let Some(tab) = job.tab.clone().filter(|_| !job.unlock.is_zero()) {
             let key = (job.fingerprint.clone(), tab);
             let mut approvals = lock_approvals(&self.ssh_approvals);
             if let Some(pending) = approvals.get(&key) {
                 return Next::Join(pending.subscribe());
             }
-            approvals.insert(key.clone(), waiting.clone());
-            listed.key = Some(key);
+            approvals.insert(key.clone(), approval.waiting.clone());
+            approval.key = Some(key);
         }
         let (reply, signature) = oneshot::channel();
-        tokio::spawn(Arc::clone(self).run_approval(job, waiting, listed, reply));
+        tokio::spawn(Arc::clone(self).run_approval(job, approval, reply));
         Next::Own(signature, counted)
     }
 
-    /// Runs one approval to its end, or until nobody waits for it, and tells
-    /// everyone who waits. The local key is dropped before that.
-    async fn run_approval(
-        self: Arc<Self>,
-        job: Job,
-        waiting: Waiting,
-        mut listed: Listed,
-        reply: oneshot::Sender<Option<Vec<u8>>>,
-    ) {
+    /// Runs one approval to its end and tells everyone who waits. If nobody
+    /// does, the prompt is dismissed; an approved read still goes on. The
+    /// local key is dropped before anyone is told.
+    async fn run_approval(self: Arc<Self>, job: Job, mut approval: Approval, reply: oneshot::Sender<Option<Vec<u8>>>) {
         // Keeps the local key for reading the item.
         let active = Active::new(Arc::clone(&self));
-        let done = tokio::select! {
+        let limit_as = Tab::limiter_key(job.tab.as_ref());
+        // Nothing but the prompt, and waiting for it, may be cut off here.
+        let asked = tokio::select! {
             biased;
-            done = self.approve_and_sign(&job) => Some(done),
-            () = listed.abandoned(&waiting) => None,
+            asked = self.authorize(&job.request, None, &limit_as) => Some(asked),
+            () = approval.abandoned() => None,
         };
-        let done = match done {
-            Some(done) => done,
-            None => Err(self.deny(&job.request, DenyReason::NotApproved).await),
+        let done = match asked {
+            Some(Ok(_)) => self.read_and_sign(&job, &mut approval).await,
+            Some(Err(reason)) => Err(reason),
+            None => Err(self.deny(&job.request, DenyReason::ClientGone).await),
         };
         drop(active);
         self.after_request().await;
-        drop(listed);
-        waiting.send_replace(Some(done.as_ref().map(drop).map_err(|reason| *reason)));
+        approval.finish(done.as_ref().map(drop).map_err(|reason| *reason));
         let _ = reply.send(done.ok());
     }
 
-    /// Asks the user, reads the private key and signs. Every refusal is
-    /// audited here or in [`Daemon::authorize`].
-    async fn approve_and_sign(&self, job: &Job) -> Result<Vec<u8>, DenyReason> {
-        self.authorize(&job.request, None, &Tab::limiter_key(job.tab.as_ref())).await?;
-        let read = timeout(self.request_timeout, self.read_approved_key(job)).await.unwrap_or_else(|_| {
+    /// Reads the approved private key and signs, unless nobody waits any more.
+    /// Every refusal is audited.
+    async fn read_and_sign(&self, job: &Job, approval: &mut Approval) -> Result<Vec<u8>, DenyReason> {
+        // The limit is for a read that hangs. Ending it any earlier could lose
+        // a session token that Proton just renewed.
+        let read = timeout(self.write_timeout, self.read_approved_key(job)).await.unwrap_or_else(|_| {
             warn!("reading an SSH key item took too long");
             Err(AuditOutcome::Denied { reason: DenyReason::InternalError })
         });
         let signed = match read {
-            Ok(key) => self.unlock_and_sign(job, key).await,
+            Ok(key) if approval.nobody_waits() => {
+                drop(key);
+                Err(AuditOutcome::Denied { reason: DenyReason::ClientGone })
+            }
+            Ok(key) => self.unlock_and_sign(job, key, approval).await,
             Err(refused) => Err(refused),
         };
         match signed {
@@ -482,8 +526,13 @@ impl Daemon {
 
     /// Signs with the approved `key` and stores the unlock, unless something
     /// that ends it happened since the request. Refuses if the key stopped
-    /// being offered meanwhile.
-    async fn unlock_and_sign(&self, job: &Job, key: SigningKey) -> Result<Vec<u8>, AuditOutcome> {
+    /// being offered, a logout was approved or everyone left meanwhile.
+    async fn unlock_and_sign(
+        &self,
+        job: &Job,
+        key: SigningKey,
+        approval: &mut Approval,
+    ) -> Result<Vec<u8>, AuditOutcome> {
         let refused = |reason| Err(AuditOutcome::Denied { reason });
         let verified = self.with_key_policy().await.map_or(Duration::ZERO, |p| p.ssh_unlock());
         let ttl = job.unlock.min(verified);
@@ -495,11 +544,8 @@ impl Daemon {
                 Err(_) => return refused(DenyReason::InternalError),
             }
             // Notices a lock or sleep that nobody looked at yet.
-            self.end_stale_unlocks().await;
-            let tab = match job.tab.clone().filter(|_| !ttl.is_zero()) {
-                Some(tab) if self.tab_alive(tab.clone()).await => Some(tab),
-                _ => None,
-            };
+            let alive = self.look_at_session(job.tab.as_ref()).await;
+            let tab = job.tab.clone().filter(|_| alive);
             let mut st = self.state.lock().await;
             // A key is taken off the list first and counted then: if one was
             // counted since, look at the list again.
@@ -509,8 +555,11 @@ impl Daemon {
             if self.offered.clears() != job.clears {
                 return refused(DenyReason::SshKeyUnavailable);
             }
+            if approval.nobody_waits() {
+                return refused(DenyReason::ClientGone);
+            }
             let Ok(signature) = key.sign(&job.data) else { return refused(DenyReason::InternalError) };
-            if let Some(tab) = tab.filter(|_| st.ssh.ends == job.ends) {
+            if let Some(tab) = tab.filter(|_| st.ssh.ends == job.ends && !ttl.is_zero()) {
                 st.ssh.unlocks.insert(job.fingerprint.clone(), tab, self.c.clock.mono(), ttl);
                 st.ssh.keys.insert(job.fingerprint.clone(), Arc::new(key));
             }

@@ -43,6 +43,7 @@ pub struct FakeBackend {
     delay: Arc<Mutex<Duration>>,
     cancellations: Arc<AtomicUsize>,
     patient: Arc<AtomicBool>,
+    list_reads: Arc<AtomicUsize>,
 }
 
 impl FakeBackend {
@@ -56,6 +57,7 @@ impl FakeBackend {
             delay: Arc::default(),
             cancellations: Arc::default(),
             patient: Arc::default(),
+            list_reads: Arc::default(),
         })
     }
 
@@ -73,6 +75,11 @@ impl FakeBackend {
     /// [`Self::script`], instead of being cancelled when there is none.
     pub fn wait_for_answers(&self) {
         self.patient.store(true, Ordering::SeqCst);
+    }
+
+    /// How often the list of offered SSH keys was read.
+    pub fn list_reads(&self) -> usize {
+        self.list_reads.load(Ordering::SeqCst)
     }
 
     /// Prompts dismissed so far because they were cancelled.

@@ -4,6 +4,7 @@
 //! operations fail with `Locked` when the daemon has not unlocked the key.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use passgate_backend_api::{Item, KeyCell, LoginUi, NewItemSpec, VaultError, VaultPort, VaultStatus};
@@ -39,6 +40,11 @@ pub struct FakeVault {
     writes: Arc<RwLock<()>>,
     /// Held for reading by reading an item.
     reads: Arc<RwLock<()>>,
+    /// Calls that [`Self::hold_writes`] and [`Self::hold_reads`] can hold.
+    writes_started: AtomicUsize,
+    reads_started: AtomicUsize,
+    reads_finished: AtomicUsize,
+    panic_on_read: AtomicBool,
 }
 
 impl FakeVault {
@@ -48,6 +54,10 @@ impl FakeVault {
             key,
             writes: Arc::default(),
             reads: Arc::default(),
+            writes_started: AtomicUsize::new(0),
+            reads_started: AtomicUsize::new(0),
+            reads_finished: AtomicUsize::new(0),
+            panic_on_read: AtomicBool::new(false),
             state: Mutex::new(State {
                 logged_in: false,
                 items: Vec::new(),
@@ -121,6 +131,26 @@ impl FakeVault {
     /// dropped.
     pub async fn hold_reads(&self) -> OwnedRwLockWriteGuard<()> {
         Arc::clone(&self.reads).write_owned().await
+    }
+
+    /// How many calls that [`Self::hold_writes`] can hold were started.
+    pub fn writes_started(&self) -> usize {
+        self.writes_started.load(Ordering::SeqCst)
+    }
+
+    /// How many item reads were started.
+    pub fn reads_started(&self) -> usize {
+        self.reads_started.load(Ordering::SeqCst)
+    }
+
+    /// How many item reads ran to their end, with or without a result.
+    pub fn reads_finished(&self) -> usize {
+        self.reads_finished.load(Ordering::SeqCst)
+    }
+
+    /// Makes the next item read panic.
+    pub fn panic_on_next_read(&self) {
+        self.panic_on_read.store(true, Ordering::SeqCst);
     }
 
     /// Titles of trashed items (test inspection).
@@ -217,6 +247,7 @@ impl VaultPort for FakeVault {
     }
 
     async fn logout(&self) -> Result<(), VaultError> {
+        self.writes_started.fetch_add(1, Ordering::SeqCst);
         let _open = self.writes.read().await;
         let mut s = self.state.lock().await;
         s.logged_in = false;
@@ -251,7 +282,10 @@ impl VaultPort for FakeVault {
     }
 
     async fn read_item(&self, reference: &ItemRef) -> Result<Item, VaultError> {
+        self.reads_started.fetch_add(1, Ordering::SeqCst);
         let _open = self.reads.read().await;
+        self.reads_finished.fetch_add(1, Ordering::SeqCst);
+        assert!(!self.panic_on_read.swap(false, Ordering::SeqCst), "told to panic");
         let mut s = self.unlocked().await?;
         let i = find(&mut s, reference)?;
         Ok(Item {
@@ -321,6 +355,7 @@ impl VaultPort for FakeVault {
         private_key: SecretValue,
         public_key: &str,
     ) -> Result<String, VaultError> {
+        self.writes_started.fetch_add(1, Ordering::SeqCst);
         let _open = self.writes.read().await;
         let mut s = self.unlocked().await?;
         let vault = vault_for_new_item(&s, vault, title)?;
@@ -348,6 +383,7 @@ impl VaultPort for FakeVault {
     }
 
     async fn delete(&self, reference: &ItemRef) -> Result<(), VaultError> {
+        self.writes_started.fetch_add(1, Ordering::SeqCst);
         let _open = self.writes.read().await;
         let mut s = self.unlocked().await?;
         let id = find(&mut s, reference)?.id.clone();

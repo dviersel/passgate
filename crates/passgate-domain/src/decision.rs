@@ -38,6 +38,8 @@ pub enum DenyReason {
     Timeout,
     /// The requester could not be identified (INV-11).
     UnidentifiedRequester,
+    /// The client left, so nobody waits for the answer any more.
+    ClientGone,
     /// The screen is locked, so nobody is there to approve a signature.
     ScreenLocked,
     /// The SSH key is not offered, or its item is gone or has another name

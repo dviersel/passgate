@@ -10,8 +10,8 @@ use std::sync::atomic::Ordering;
 
 use passgate_backend_api::{ApprovalError, KeyError, LocalKey, PromptCancel};
 use passgate_domain::{
-    AccessRequest, AllowVia, ApprovalPrompt, ApprovalTicket, AuditEvent, AuditOutcome, Decision, DenyReason, Policy,
-    RequesterKey, evaluate, grant_after_approval,
+    AccessRequest, AllowVia, ApprovalPrompt, ApprovalTicket, AuditEvent, AuditOutcome, CancellationLimiter, Decision,
+    DenyReason, OperationKind, Policy, RequesterKey, Tab, evaluate, grant_after_approval,
 };
 use tracing::{info, warn};
 
@@ -20,8 +20,8 @@ use crate::conn::Conn;
 use crate::policy_store::{Loaded, strictest};
 use crate::sound::start_alert;
 
-/// Maximum buffered audit events while locked.
-const MAX_PENDING_AUDIT: usize = 10_000;
+/// Audit events buffered while locked.
+pub const MAX_PENDING_AUDIT: usize = 10_000;
 
 /// How a fresh approval is obtained.
 pub(crate) enum ApprovalMode {
@@ -34,8 +34,14 @@ pub(crate) enum ApprovalMode {
 impl Daemon {
     /// Records an audit event (written now if unlocked, else buffered).
     pub(crate) async fn audit_event(&self, event: AuditEvent) {
+        // Right after an approval a full buffer can be written out, so
+        // nothing has to be evicted.
+        let full = self.state.lock().await.pending_audit.len() >= self.audit_buffer;
+        if full {
+            self.flush_audit().await;
+        }
         let mut st = self.state.lock().await;
-        if st.pending_audit.len() >= MAX_PENDING_AUDIT {
+        if st.pending_audit.len() >= self.audit_buffer {
             // Evict the oldest low-value event (denials, expiry), never an
             // Allowed or Tampered record; if none is evictable, drop the new
             // event instead. Either way the loss is counted and logged as an
@@ -54,7 +60,7 @@ impl Daemon {
         self.flush_audit().await;
     }
 
-    async fn flush_audit(&self) {
+    pub(crate) async fn flush_audit(&self) {
         let mut st = self.state.lock().await;
         if st.pending_audit.is_empty() {
             return;
@@ -151,25 +157,34 @@ impl Daemon {
     /// Obtains a fresh biometric approval for `prompt` and makes the key
     /// available in the key cell. Fails closed on every error (INV-11).
     /// Progress goes to `conn`, if the client understands it. Cancelled
-    /// prompts are counted for `limit_as`.
+    /// prompts are counted for `limit_as`, and those for SSH signatures also
+    /// all together.
     pub(crate) async fn fresh_approval(
         &self,
+        req: &AccessRequest,
         prompt: &ApprovalPrompt,
         mode: ApprovalMode,
         conn: Option<&mut Conn>,
         limit_as: &RequesterKey,
     ) -> Result<(), DenyReason> {
-        if self.state.lock().await.limiter.is_blocked(limit_as, self.c.clock.mono()) {
-            return Err(DenyReason::RateLimited);
-        }
+        let signing = req.operation.kind() == OperationKind::Sign;
+        self.check_limits(limit_as, signing).await?;
         // Prompt flood protection: one prompt on screen, a few waiting.
         // The guard releases the slot even if this future is cancelled.
         let _slot = QueueSlot::take(&self.waiting).ok_or(DenyReason::QueueFull)?;
         let permit = self.prompt_gate.acquire().await;
+        // While this waited, others were answered and the owner may have left.
+        self.check_limits(limit_as, signing).await?;
+        if signing {
+            self.end_stale_unlocks().await;
+            if self.state.lock().await.ssh.session.is_some_and(|s| s.locked) {
+                return Err(DenyReason::ScreenLocked);
+            }
+        }
         if let Some(conn) = conn {
             conn.progress("Waiting for Touch ID approval…").await;
         }
-        let result = self.run_backend(prompt, mode).await;
+        let result = self.run_backend(prompt, mode, signing).await;
         drop(permit);
 
         let key = match result {
@@ -196,11 +211,29 @@ impl Daemon {
         Ok(())
     }
 
+    /// Refuses more prompts for a requester, or for SSH signatures in total,
+    /// after too many that were not approved.
+    async fn check_limits(&self, limit_as: &RequesterKey, signing: bool) -> Result<(), DenyReason> {
+        let now = self.c.clock.mono();
+        let blocked = self.state.lock().await.limiter.is_blocked(limit_as, now)
+            || (signing && self.lock_ssh_prompts().is_blocked(&Tab::limiter_key(None), now));
+        if blocked { Err(DenyReason::RateLimited) } else { Ok(()) }
+    }
+
+    fn lock_ssh_prompts(&self) -> std::sync::MutexGuard<'_, CancellationLimiter> {
+        self.ssh_prompts.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Shows the prompt and waits for the answer, at most
     /// `approval_timeout`. On every exit (answer, error, timeout, or this
     /// future being dropped) the prompt sound stops and an unanswered dialog
     /// is dismissed.
-    async fn run_backend(&self, prompt: &ApprovalPrompt, mode: ApprovalMode) -> Result<Option<LocalKey>, DenyReason> {
+    async fn run_backend(
+        &self,
+        prompt: &ApprovalPrompt,
+        mode: ApprovalMode,
+        signing: bool,
+    ) -> Result<Option<LocalKey>, DenyReason> {
         let prompt = prompt.clone();
         let cancel = PromptCancel::default();
         let backend_cancel = cancel.clone();
@@ -211,6 +244,8 @@ impl Daemon {
         let policy = self.precheck_policy().await;
         let _alert =
             policy.prompt_sound().map(|s| start_alert(Arc::clone(&self.c.sound), s, policy.prompt_sound_repeat()));
+        // Dropped before `dismiss`: a prompt is counted before it goes away.
+        let mut shown = ShownSshPrompt(signing.then_some(self));
         let task = match mode {
             ApprovalMode::UnlockKey => {
                 let keys = Arc::clone(&self.c.keys);
@@ -229,6 +264,9 @@ impl Daemon {
             Ok(Ok(r)) => {
                 // Answered: the dialog is gone already.
                 dismiss.0 = None;
+                if !matches!(r, Err(DenyReason::NotApproved | DenyReason::Timeout)) {
+                    shown.0 = None;
+                }
                 r
             }
             Ok(Err(_join)) => Err(DenyReason::InternalError),
@@ -271,7 +309,7 @@ impl Daemon {
         if !self.c.keys.is_enrolled() {
             return Err(self.deny(req, DenyReason::InternalError).await);
         }
-        if let Err(reason) = self.fresh_approval(&prompt, ApprovalMode::UnlockKey, conn, limit_as).await {
+        if let Err(reason) = self.fresh_approval(req, &prompt, ApprovalMode::UnlockKey, conn, limit_as).await {
             return Err(self.deny(req, reason).await);
         }
         let Some(policy) = self.with_key_policy().await else {
@@ -347,6 +385,22 @@ impl Drop for DismissOnDrop {
     fn drop(&mut self) {
         if let Some(c) = self.0.take() {
             c.cancel();
+        }
+    }
+}
+
+/// An SSH signing prompt on screen. Counts for the limit of all of them when
+/// dropped unless disarmed: cancelled, timed out, or abandoned by its client.
+struct ShownSshPrompt<'a>(Option<&'a Daemon>);
+
+impl Drop for ShownSshPrompt<'_> {
+    fn drop(&mut self) {
+        if let Some(daemon) = self.0.take() {
+            // One count for all tabs, so any fixed key will do.
+            let blocked = daemon.lock_ssh_prompts().record_cancel(&Tab::limiter_key(None), daemon.c.clock.mono());
+            if blocked {
+                warn!("too many SSH signing prompts were not approved; refusing all of them for a while");
+            }
         }
     }
 }

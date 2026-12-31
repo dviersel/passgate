@@ -87,6 +87,8 @@ pub struct Budgets {
     pub write: Duration,
     pub agent_message: Duration,
     pub agent_idle: Duration,
+    /// Audit records kept while locked.
+    pub audit_buffer: usize,
 }
 
 impl Default for Budgets {
@@ -97,6 +99,7 @@ impl Default for Budgets {
             write: passgate_daemon::WRITE_TIMEOUT,
             agent_message: passgate_daemon::ssh::agent::MESSAGE_TIMEOUT,
             agent_idle: passgate_daemon::ssh::agent::IDLE_TIMEOUT,
+            audit_buffer: passgate_daemon::access::MAX_PENDING_AUDIT,
         }
     }
 }
@@ -184,7 +187,7 @@ impl Harness {
         };
         let daemon = Daemon::new(c, dir, true).unwrap();
         let daemon = daemon.with_approval_timeout(budgets.approval).with_request_timeout(budgets.request);
-        let daemon = daemon.with_write_timeout(budgets.write);
+        let daemon = daemon.with_write_timeout(budgets.write).with_audit_buffer(budgets.audit_buffer);
         let daemon = daemon.with_agent_message_timeout(budgets.agent_message);
         let daemon = Arc::new(daemon.with_agent_idle_timeout(budgets.agent_idle));
         let socket = dir.join(socket_name);
