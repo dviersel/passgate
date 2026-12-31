@@ -141,6 +141,215 @@ These paths have no automated test against the real backend. Use throwaway value
 ## E. Clean account install (slice 7)
 
 1. Create a new macOS user, log in, enrol a fingerprint for it.
-2. Install the notarized release (`brew install --cask passgate` from the tap, or unzip the release, move `Passgate.app` to /Applications, copy `pgate` to `/usr/local/bin`).
+2. Install the notarized release (`brew install --cask passgate` from the tap, or unzip the release, move `Passgate.app` to /Applications, copy `pgate` to `/usr/local/bin`, then `sudo ln -s pgate /usr/local/bin/pgate-ssh-sign`).
 3. Gatekeeper opens the app without warnings (`spctl -a -vv /Applications/Passgate.app` says "Notarized Developer ID").
 4. Run sections B–D. Then `pgate logout`, uninstall (`packaging/macos/uninstall.sh` or `brew uninstall --cask passgate`), delete the test user.
+
+## F. SSH agent (ADR 0016)
+
+Run these in order; they are grouped so that you change app as little as possible. **[must]** marks what must pass before release. Write each result next to its box.
+
+Never paste a private key, passphrase or other secret into a chat, issue, pull request or these results.
+
+**About the dialog text.** macOS shows the daemon's text after "Passgate is trying to", so its first letter is lowercase. `<n>` is a pid. The names after `↳` depend on your setup.
+
+**You need:** the `PassgateTest` vault with the item `Sample`; a GitHub test repository cloned over SSH (`git@github.com:…`); your usual terminal (Warp), Terminal.app, IntelliJ IDEA, Claude Code and the Proton Pass app. Keep 1Password installed until this section passes.
+
+Ten SSH prompts that are cancelled, timed out or abandoned within 5 minutes block new ones for 5 minutes, and three cancels in one tab block that tab for a minute. If you hit that, wait.
+
+### Upgrade and install
+
+**F1 [must] The upgrade keeps the login and the policy**
+1. Before installing, with the old version logged in: run `pgate policy show` and note the output.
+2. `packaging/macos/build-app.sh && packaging/macos/sign.sh && packaging/macos/install-dev.sh`
+3. `pgate status`, `pgate policy show`, `pgate get pass://PassgateTest/Sample/password`, `pgate audit tail -n 5`
+
+Expected: still logged in; the same settings as before, plus `ssh-unlock           28800 s`; one Touch ID dialog for `get` (and one for `audit tail`); no `WARNING` and no record of a tampered or rolled-back policy.
+
+- [ ] Result:
+
+**F2 The installed link**
+1. `ls -l /usr/local/bin/pgate /usr/local/bin/pgate-ssh-sign`
+
+Expected: `pgate-ssh-sign -> pgate`, both owned by `root`.
+
+- [ ] Result:
+
+### Keys
+
+**F3 [must] Create a key and add it to GitHub**
+1. `pgate ssh create --vault PassgateTest --title passgate-test > ~/.ssh/passgate-test.pub`
+
+   Expected dialog: `create SSH key "passgate-test" (PassgateTest)`, then `It will be offered to ssh and git`, then the requester and chain. The file holds one `ssh-ed25519 … passgate-test` line; the terminal shows the `~/.ssh/config` and `git config` hints.
+2. On GitHub, add that public key twice: as an authentication key and as a signing key.
+3. Put this in `~/.ssh/config`, above any `Host *` block and any other `github.com` block:
+   ```
+   Host github.com
+     IdentityAgent "~/Library/Application Support/Passgate/agent.sock"
+     IdentityFile ~/.ssh/passgate-test.pub
+     IdentitiesOnly yes
+   ```
+
+- [ ] Result:
+
+**F4 [must] The item in the Proton Pass app**
+1. In the Proton Pass app, open `passgate-test` in `PassgateTest`.
+2. Add a note to the item and save. Do not change or copy the key fields.
+
+Expected: the app shows an SSH key item with a public and a private key, and saves without errors. F7 then shows that the key still works.
+
+- [ ] Result:
+
+**F5 [must] Import a key exported from 1Password**
+1. In 1Password, export the private key of a test SSH key as an OpenSSH file (with a passphrase if offered), into a folder that is not synced.
+2. `pgate ssh import --vault PassgateTest --title from-1password < path/to/exported-key > /tmp/from-1password.pub`
+
+   Expected: if the file has a passphrase, `Passphrase of the key: ` first. Then the dialog `import SSH key "from-1password" (PassgateTest)`, a `SHA256:…` line and `It will be offered to ssh and git`. The fingerprint equals the one 1Password shows for the key.
+3. `rm path/to/exported-key /tmp/from-1password.pub`
+
+- [ ] Result:
+
+**F6 [must] Import with a passphrase**
+1. `ssh-keygen -t ed25519 -f /tmp/pg-enc` and type a throwaway passphrase when asked.
+2. `pgate ssh import --vault PassgateTest --title encrypted-test < /tmp/pg-enc`
+
+   Expected: `Passphrase of the key: `, then the dialog `import SSH key "encrypted-test" (PassgateTest)`; its `SHA256:…` line equals the output of `ssh-keygen -lf /tmp/pg-enc.pub`.
+3. Run step 2 again with another title and a wrong passphrase. Expected: `wrong passphrase for the private key`, no dialog.
+4. `rm /tmp/pg-enc /tmp/pg-enc.pub`
+
+- [ ] Result:
+
+### Everyday use (your usual terminal, Warp)
+
+**F7 [must] `git push` twice: one prompt**
+1. In the test repository: `git commit --allow-empty --no-gpg-sign -m "agent test 1" && git push`
+
+   Expected dialog:
+   ```
+   use SSH key "passgate-test" (PassgateTest) to log in as git
+   In this tab for up to 8 h
+   ⌨ ssh · Apple · com.apple.ssh · pid <n>
+   ↳ git ← zsh ← …
+   ```
+   The push succeeds.
+2. Commit and push again the same way. Expected: no dialog.
+3. `pgate ssh list` (dialog `list your SSH keys`). Expected: the line for `PassgateTest/passgate-test` ends in `unlocked`, the other keys in `locked`.
+4. `pgate audit tail -n 10`. Expected: records with `use ssh key "passgate-test" in "PassgateTest" SHA256:… for login as git in ttys …`, the second one allowed by the unlock.
+
+- [ ] Result:
+
+**F8 [must] A new tab asks again**
+1. Open a new tab, go to the repository and run `git fetch`.
+
+Expected: the F7 dialog again.
+
+- [ ] Result:
+
+**F9 [must] Claude Code in its own tab**
+1. Open a new tab, start Claude Code in the repository and ask it to run `git fetch`.
+
+Expected: a dialog whose chain names `claude`.
+
+- [ ] Result:
+
+**F10 [must] Claude Code in an unlocked tab**
+1. In the tab of F7, start Claude Code and ask it to run `git fetch`.
+
+Expected: no dialog.
+
+- [ ] Result:
+
+**F11 [must] A signed commit shows as Verified**
+1. In the repository (the commit email must be a verified address of your GitHub account):
+   ```sh
+   git config gpg.format ssh
+   git config gpg.ssh.program pgate-ssh-sign
+   git config user.signingkey ~/.ssh/passgate-test.pub
+   ```
+2. In the F7 tab: `git commit -S --allow-empty -m "signed test"`. Expected: no dialog.
+3. In a new tab: `git commit -S --allow-empty -m "signed test 2"`
+
+   Expected dialog:
+   ```
+   use SSH key "passgate-test" (PassgateTest) to sign a git commit or tag
+   In this tab for up to 8 h
+   ⌨ ssh-keygen · Apple · com.apple.ssh-keygen · pid <n>
+   ↳ git ← zsh ← …
+   ```
+4. `git push`. Expected: no dialog; GitHub shows both commits as **Verified**.
+
+- [ ] Result:
+
+**F12 [must] Ctrl-C keeps you logged in**
+1. In a new tab: `git fetch`. While the dialog is up, click the terminal and press Ctrl-C. Expected: the dialog closes by itself.
+2. In another new tab: `git fetch`, touch the sensor and press Ctrl-C at once.
+3. `pgate vault list`
+
+Expected: one Touch ID dialog, then your vaults. Not `not logged in`.
+
+- [ ] Result:
+
+### Other apps
+
+**F13 [must] A Terminal.app tab**
+1. In Terminal.app, go to the repository and run `git fetch` twice.
+
+Expected: one dialog with `In this tab for up to 8 h`, its chain ending in `login ← Terminal`; no dialog the second time.
+
+- [ ] Result:
+
+**F14 [must] IntelliJ push**
+1. Start IntelliJ IDEA from the Dock, not from a terminal. Its Git settings must use the native (system) SSH.
+2. Push a commit with IntelliJ's push dialog, not its built-in terminal. Do it twice.
+
+   Expected: one dialog with `In IntelliJ IDEA · 2ZEFAR8TH3 · com.jetbrains.intellij · for up to 8 h` (the signing id differs for other editions); no dialog the second time.
+3. Quit IntelliJ, start it again and push. Expected: a new dialog.
+
+- [ ] Result:
+
+### What ends an unlock
+
+For F15 to F18: first run `git fetch` in one tab until it needs no dialog, then do the step, then `git fetch` in the same tab. Expected every time: **a new dialog**.
+
+**F15 [must] `pgate ssh lock` and a policy change**
+1. `pgate ssh lock`. Expected: `SSH keys locked.`, no Touch ID. Then `git fetch`.
+2. `pgate policy set ssh-unlock 28800` (Touch ID), then `git fetch`.
+
+- [ ] Result:
+
+**F16 [must] Screen lock**
+1. Press Ctrl-Cmd-Q, wait 5 s, unlock.
+
+- [ ] Result:
+
+**F17 [must] Lid closed**
+1. Close the lid for 1 minute, open it and unlock.
+
+- [ ] Result:
+
+**F18 [must] Fast user switching**
+1. Switch to another macOS user without logging out, then switch back.
+
+- [ ] Result:
+
+**F19 [must] Logout**
+1. `pgate logout`, then `pgate login`.
+2. `pgate ssh list`. Expected: no keys, because logout clears the list.
+3. `pgate ssh add pass://PassgateTest/passgate-test`. Expected dialog: `offer SSH key "passgate-test" (PassgateTest) to ssh and git`.
+4. `git fetch` in the same tab. Expected: a new dialog.
+
+- [ ] Result:
+
+### Uninstall
+
+Do this last: it logs out and removes Passgate.
+
+**F20 [must] Uninstall removes only Passgate's link**
+1. `sudo rm /usr/local/bin/pgate-ssh-sign && sudo touch /usr/local/bin/pgate-ssh-sign`, then `packaging/macos/install-dev.sh`.
+
+   Expected: `ERROR: /usr/local/bin/pgate-ssh-sign exists and is not Passgate's link to pgate. Move it away and rerun.`
+2. `packaging/macos/uninstall.sh`. Expected: Passgate is removed, but the empty file `/usr/local/bin/pgate-ssh-sign` stays.
+3. `sudo rm /usr/local/bin/pgate-ssh-sign`, run `packaging/macos/install-dev.sh`, then `packaging/macos/uninstall.sh` again. Expected: the link is gone too.
+4. Reinstall and `pgate login`. Remove the test items (`pgate item delete pass://PassgateTest/<title>`), the test keys on GitHub and the `~/.ssh/config` test block, and `pgate ssh add` your own keys.
+
+- [ ] Result:

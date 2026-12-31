@@ -28,6 +28,7 @@ agents / scripts / shells ──> pgate (thin, untrusted) ──unix socket, ver
   Signed requesters always show their verified signing identifier, so a renamed copy of a signed binary cannot pass for another program. Unsigned requesters are flagged with `⚠️ … · UNSIGNED`. A long parent chain keeps its nearest process and its origin (such as `Terminal`) and leaves out the middle, so wrapper processes cannot hide where a request came from. In vault, item and process names, these markers and any look-alike symbols (including emoji) are shown escaped as `\u{…}`, so a name cannot imitate them. Long names are shortened field by field, so the signer, `UNSIGNED`, pid and command are always visible; long paths and commands keep their start and end.
 - **Grants**: after you approve a read, *the same process* may repeat *the same read* without prompting for up to 60 s (configurable from 0 to 300 s). Writes, policy changes, login and logout always prompt.
 - A process that cancels 3 prompts within 60 s is auto-denied for 60 s, so an agent cannot spam you until you tap out of habit.
+- `pgated` is also an SSH agent: keys stay in Proton Pass, and one Touch ID unlocks one key for one terminal tab (see [SSH keys](#ssh-keys)).
 - Every decision goes into a tamper-evident audit log (HMAC hash chain). Secret values are never logged.
 
 ## Install
@@ -89,7 +90,7 @@ pgate env import .env --vault Work            # checklist, one Touch ID; moves t
 pgate status                                  # no Touch ID; shows no item data
 ```
 
-All commands: `login`, `logout`, `status`, `vault list`, `item list|view|create|edit|delete`, `get`, `run`, `inject`, `env import`, `policy show|set`, `audit tail`, `completions`. Add `--json` for machine-readable output. Secret values are never accepted as arguments: `item create --password-stdin` and `item edit --set password=-` read them from stdin.
+All commands: `login`, `logout`, `status`, `vault list`, `item list|view|create|edit|delete`, `get`, `run`, `inject`, `env import`, `ssh create|import|add|remove|list|lock`, `policy show|set`, `audit tail`, `completions`. Add `--json` for machine-readable output. Secret values are never accepted as arguments: `item create --password-stdin` and `item edit --set password=-` read them from stdin.
 
 `item create --type login|note|custom` picks the item type (default `login`). A `custom` item is Proton Pass's "Other" type: a title, a note (from `--password-stdin`) and nothing else.
 
@@ -106,6 +107,78 @@ pgate env import .env.local --vault Work [--title "myapp .env.local"] [--type cu
 3. The original file is copied to `<file>.pgate-backup` (mode 0600). Each selected value is replaced by `"pass://<vault>/<title>/<KEY>"`; comments, order and unselected lines stay byte for byte. The rewritten file is mode 0600.
 
 It refuses before the prompt when there is no terminal (an agent cannot run it), when `pgate run` could not load the file, when the backup already exists, or when the file is in a git work tree and the backup would not be ignored (add `*.pgate-backup` to `.gitignore`). It also refuses when the vault already has an item with that title. Lines that are already `pass://` references, empty values and values another loader might read differently (inline `#` comments, `$VAR` expansion, backslash escapes) are never moved. Delete the backup once `pgate run --env-file <file> -- …` works.
+
+### SSH keys
+
+Passgate can hold your SSH keys. The private keys live in Proton Pass and are never stored unencrypted on disk, and `ssh` and `git` use them through its agent.
+
+#### Create or import a key
+
+```sh
+pgate ssh create --vault Work --title github > ~/.ssh/github.pub   # Touch ID; a new Ed25519 key
+pgate ssh add "pass://Work/My server key"                          # Touch ID; a key already in Proton Pass
+pgate ssh list                                                     # Touch ID
+pgate ssh remove "pass://Work/github"                              # Touch ID; stops offering it, keeps the item
+```
+
+`create`, `add` and `import` print the public key and tell you how to set up `ssh` and `git`. Add the public key to the server or to GitHub. `>` overwrites a file, so pick a new name.
+
+Deleting an offered key with `pgate item delete` also stops offering it, and `pgate logout` clears the whole list.
+
+To move a key from 1Password:
+
+1. Export the private key as an OpenSSH private key file, with a passphrase if you can. Save it in a folder that is not synced to a cloud.
+2. Import it. `pgate` asks for the passphrase. Proton Pass stores the key without it, encrypted like every item.
+   ```sh
+   pgate ssh import --vault Work --title github < path/to/exported-key > ~/.ssh/github.pub
+   ```
+3. Check that the key works (below), then delete the exported file with `rm path/to/exported-key`. Do not move it to the Trash. Backups and snapshots may still hold a copy, which is why the passphrase helps.
+
+A key never goes on the command line and is never typed: `import` only reads it from a file or a pipe. A file in an older PEM format must be converted first; work on a copy with `ssh-keygen -p -f <file>`.
+
+#### Move one host at a time
+
+Add a block to `~/.ssh/config`, **above** any `Host *` block, because `ssh` uses the first value it finds:
+
+```
+Host github.com
+  IdentityAgent "~/Library/Application Support/Passgate/agent.sock"
+  IdentityFile ~/.ssh/github.pub
+  IdentitiesOnly yes
+```
+
+Hosts without such a block keep using your old agent. To go back, remove the block.
+
+#### When you need Touch ID again
+
+One Touch ID unlocks **one key for one terminal tab**, or for one app such as an IDE, for up to 8 hours. A new tab asks again. An AI agent in a tab of its own asks too.
+
+The unlock ends when the time is up, the screen locks, you switch macOS users, the Mac sleeps, the tab or app closes, you run `pgate ssh lock`, you log out, you change any policy setting, you remove the key, or the daemon restarts. `pgate ssh lock` needs no Touch ID.
+
+```sh
+pgate ssh lock                        # end all unlocks now
+pgate policy set ssh-unlock 3600      # 1 hour; 0 asks for every signature; at most 86400
+```
+
+Anything that runs in an unlocked tab can use that key. Read [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md) for the limits.
+
+#### Sign git commits
+
+```sh
+git config --global gpg.format ssh
+git config --global gpg.ssh.program pgate-ssh-sign
+git config --global user.signingkey ~/.ssh/github.pub
+git config --global commit.gpgsign true              # optional: sign every commit
+```
+
+`--global` moves all your signing to Passgate at once. Leave it out to try one repository first. On GitHub, add the public key a second time, as a signing key. `pgate-ssh-sign` is installed next to `pgate`; if an app cannot find it, use `/usr/local/bin/pgate-ssh-sign`.
+
+#### Not supported
+
+- RSA, DSA, hardware (`sk-`) keys and certificates.
+- Post-quantum keys, for now.
+- Agent forwarding, and adding keys with `ssh-add`.
+- Limiting an unlock to certain hosts.
 
 ### Shell completion
 
@@ -143,6 +216,7 @@ pgate policy show
 pgate policy set grant-ttl 0        # every read prompts
 pgate policy set allow-run false    # disable run/inject
 pgate policy set allow-writes false
+pgate policy set ssh-unlock 3600    # how long an SSH unlock lasts
 pgate policy set prompt-sound Glass  # chime while a Touch ID prompt waits
 pgate policy set prompt-sound-repeat 5  # repeat every 5 s until the prompt ends
 ```
@@ -154,6 +228,7 @@ Changing the policy needs Touch ID. The policy file is authenticated: if it is e
 | `grant-ttl` | 60 | 0 to 300 seconds |
 | `allow-run` | true | `true`, `false` |
 | `allow-writes` | true | `true`, `false` |
+| `ssh-unlock` | 28800 (8 h) | 0 to 86400 seconds |
 | `prompt-sound` | `off` | `off`, or a macOS system sound: Basso, Blow, Bottle, Frog, Funk, Glass, Hero, Morse, Ping, Pop, Purr, Sosumi, Submarine, Tink |
 | `prompt-sound-repeat` | 0 | 0 (play once) or 5 to 55 seconds |
 
@@ -165,6 +240,8 @@ Protected against: any process running as you, including AI coding agents with f
 
 - A secret handed to a process is in that process (and, with `run`, in the child's environment).
 - An approved grant can be used by the same process until it expires.
+- Anything in a tab with an unlocked SSH key can use that key. Any program can list your offered public keys and their comments without Touch ID.
+- `ssh` cannot check that the agent it talks to is Passgate. A fake agent cannot get your keys.
 - If you approve blindly, nothing protects you. Read the dialog.
 - Root, kernel compromise, physical attacks on an unlocked Mac and a compromised Proton are out of scope.
 - **The Proton Pass desktop app and browser extension are separate access paths. Passgate does not protect them.**
