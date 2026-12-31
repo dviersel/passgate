@@ -141,7 +141,11 @@ fn wrapper_processes_cannot_push_the_origin_out_of_the_chain() {
     assert!(who.ancestors.len() <= crate::identity::MAX_ANCESTORS);
     let p = prompt_for(&request(1, who.clone(), Operation::ListVaults)).render();
     assert!(p.ends_with("\u{21B3} wrap0 \u{2190} … \u{2190} claude \u{2190} Terminal"), "{p}");
-    assert!(who.chain().ends_with("wrap2 <- … <- wrap19 <- claude <- Terminal <- launchd"), "{}", who.chain());
+    assert!(
+        who.chain().ends_with(r#""wrap2" <- … <- "wrap19" <- "claude" <- "Terminal" <- "launchd""#),
+        "{}",
+        who.chain()
+    );
 }
 
 #[test]

@@ -46,6 +46,26 @@ pub fn escape_for_display(s: &str) -> String {
     out
 }
 
+/// `s` in double quotes, for text that is stored or printed next to other
+/// text. Deceptive characters are escaped as in [`escape_for_display`], `"`
+/// and `\` with a backslash, so the value always ends at the closing quote.
+pub fn quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if is_deceptive(c) {
+            let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
+        } else {
+            if matches!(c, '"' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out.push('"');
+    out
+}
+
 /// Characters the daemon uses as markers in approval prompts. They are
 /// escaped in every untrusted name (vaults, items, fields, executables) so a
 /// name can never imitate a marker such as the unsigned warning.
@@ -153,6 +173,15 @@ mod tests {
     fn escapes_bidi_and_controls() {
         assert_eq!(escape_for_display("a\u{202E}b\nc"), "a\\u{202E}b\\u{000A}c");
         assert_eq!(escape_for_display("plain/path"), "plain/path");
+    }
+
+    #[test]
+    fn quoted_values_end_at_the_closing_quote() {
+        assert_eq!(quoted("Café “x” 🔑 · 50%"), "\"Café “x” 🔑 · 50%\"");
+        assert_eq!(quoted(r#"a" b\"#), r#""a\" b\\""#);
+        // An escape can be told from the same characters in the value.
+        assert_eq!(quoted("\u{202E}"), r#""\u{202E}""#);
+        assert_eq!(quoted(r"\u{202E}"), r#""\\u{202E}""#);
     }
 
     #[test]

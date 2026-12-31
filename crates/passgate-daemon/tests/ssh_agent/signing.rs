@@ -465,7 +465,7 @@ async fn inv11_prompt_is_dismissed_when_nobody_waits() {
         h.user(UserAction::Approve);
         assert!(sign(&h, &key, &login(&key, "git")).await.is_some());
         assert_eq!(h.prompts(), before + 2);
-        assert!(audit(&h).await.iter().any(|l| l.contains("ClientGone") && l.contains("login as git")));
+        assert!(audit(&h).await.iter().any(|l| l.contains("ClientGone") && l.contains(r#"login as "git""#)));
     }
 }
 
@@ -667,7 +667,7 @@ async fn inv12_unlock_does_not_serve_when_the_audit_buffer_is_full() {
     assert_covered(&h, &key, "written out, so the unlock serves again").await;
     let lines = audit(&h).await;
     for n in 0..=4 {
-        let user = format!("login as user-{n} ");
+        let user = format!("login as \"user-{n}\" ");
         assert_eq!(lines.iter().filter(|l| l.contains(&user)).count(), 1, "{user}: {lines:?}");
     }
 }
@@ -921,13 +921,13 @@ async fn inv12_every_signature_is_audited() {
         assert!(found[0].contains(outcome) && found[0].contains("in ttys 0x1"), "{}", found[0]);
         assert!(found[0].contains("SHA256:"), "{}", found[0]);
     };
-    one("login as first", "Fresh");
-    one("login as second", "SshUnlock");
+    one(r#"login as "first""#, "Fresh");
+    one(r#"login as "second""#, "SshUnlock");
     one("a git signature", "SshUnlock");
     one("signing data for \"file\"", "Fresh");
     one("signing data for \"other\"", "NotApproved");
-    one("login as stranger", "SshKeyUnavailable");
-    one("login as forwarded", "SshSession");
+    one(r#"login as "stranger""#, "SshKeyUnavailable");
+    one(r#"login as "forwarded""#, "SshSession");
 }
 
 /// Approves a login while reading the item is slow, runs `meanwhile`, and
@@ -993,7 +993,7 @@ async fn inv11_no_signature_when_the_key_was_removed_during_the_approval() {
         assert!(matches!(removed, Response::Ok), "{removed:?}");
     };
     assert!(!during_the_read(&h, &key, remove).await);
-    assert!(audit(&h).await.iter().any(|l| l.contains("SshKeyUnavailable") && l.contains("login as git")));
+    assert!(audit(&h).await.iter().any(|l| l.contains("SshKeyUnavailable") && l.contains(r#"login as "git""#)));
 
     let added = approved(&h, Request::SshAdd { reference: item("pass://Work/laptop") }).await;
     assert!(matches!(added, Response::SshKey(_)), "{added:?}");

@@ -235,7 +235,7 @@ Expected: the app shows an SSH key item with a public and a private key, and sav
    The push succeeds.
 2. Commit and push again the same way. Expected: no dialog.
 3. `pgate ssh list` (dialog `list your SSH keys`). Expected: the line for `PassgateTest/passgate-test` ends in `unlocked`, the other keys in `locked`.
-4. `pgate audit tail -n 10`. Expected: records with `use ssh key "passgate-test" in "PassgateTest" SHA256:… for login as git in ttys …`, the second one allowed by the unlock.
+4. `pgate audit tail -n 10`. Expected: records with `use ssh key "passgate-test" in "PassgateTest" SHA256:… for login as "git" in ttys …`, the second one allowed by the unlock.
 
 - [ ] Result:
 
