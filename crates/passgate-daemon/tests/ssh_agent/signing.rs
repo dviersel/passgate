@@ -970,6 +970,32 @@ async fn inv8_housekeeping_notices_a_missing_agent_socket() {
     assert_eq!(h.prompts(), before);
 }
 
+/// The request that notices the replacement may be gone before it is dealt
+/// with. Counts warnings of the whole process, so it relies on nextest.
+#[cfg(feature = "insecure-dev")]
+#[tokio::test(flavor = "multi_thread")]
+async fn inv8_replaced_agent_socket_ends_unlocks_although_the_client_left() {
+    let (h, key) = unlocked().await;
+    let log = h.state_dir().join("test-output");
+    let writer = std::fs::File::create(&log).unwrap();
+    tracing_subscriber::fmt().with_max_level(tracing::Level::WARN).with_writer(writer).with_ansi(false).init();
+    let warnings = || std::fs::read_to_string(&log).unwrap().matches("the SSH agent socket was removed").count();
+
+    let mut relay = connect(&h).await;
+    assert_eq!(h.daemon.ssh_unlocked_tabs().await, 1);
+    move_aside(&h.agent_socket);
+    relay.0.write_all(&string(&sign_request(&key, &login(&key, "git")))).await.unwrap();
+    relay.0.shutdown().await.unwrap();
+    // Closed or refused: either way the daemon is done with the request.
+    relay.answer().await;
+
+    h.daemon.housekeeping().await;
+    assert_eq!(h.daemon.ssh_unlocked_tabs().await, 0);
+    until("the warning", || warnings() > 0).await;
+    h.daemon.housekeeping().await;
+    assert_eq!(warnings(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn inv8_agent_socket_moved_and_put_back_between_two_looks_is_noticed() {
     let (h, key) = unlocked().await;

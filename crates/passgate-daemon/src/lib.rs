@@ -95,7 +95,7 @@ pub(crate) struct State {
 /// The daemon.
 pub struct Daemon {
     pub(crate) c: Components,
-    pub(crate) state: Mutex<State>,
+    pub(crate) state: Arc<Mutex<State>>,
     pub(crate) policy_store: PolicyStore,
     pub(crate) audit: AuditLog,
     /// The one list of offered SSH keys: changes are atomic within it.
@@ -151,14 +151,14 @@ impl Daemon {
             insecure: !c.approval.is_production(),
             offered: Arc::new(OfferedKeys::new(Arc::clone(&c.keys))),
             c,
-            state: Mutex::new(State {
+            state: Arc::new(Mutex::new(State {
                 grants: GrantSet::new(),
                 limiter: CancellationLimiter::default(),
                 policy: None,
                 pending_audit: Vec::new(),
                 audit_dropped: 0,
                 ssh: SshState::default(),
-            }),
+            })),
             ssh_approvals: Approvals::default(),
             session_look: Mutex::new(false),
             look_slot: Arc::new(Semaphore::new(1)),

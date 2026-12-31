@@ -235,22 +235,33 @@ impl Daemon {
     /// agent socket is not, all unlocks end and nothing is signed until a
     /// restart: honest clients cannot reach the daemon any more, and whoever
     /// still does may be relaying for the owner (INV-8).
+    ///
+    /// This runs apart from the caller, because the client whose request
+    /// notices it may leave at any moment. Every look ends what is left.
     async fn check_sockets(&self) {
-        let sockets = Arc::clone(&self.sockets);
-        let look = move || (sockets.agent.newly_replaced(), sockets.main.newly_replaced());
-        let (agent, main) = tokio::task::spawn_blocking(look)
-            .await
-            // Unknown counts as replaced (INV-11).
-            .unwrap_or_else(|_| (self.sockets.agent.mark_replaced(), false));
-        if agent {
-            self.end_all_unlocks().await;
-            warn!(
-                "the SSH agent socket was removed or replaced, maybe by a program that relays requests; \
-                 no SSH signatures until Passgate restarts"
-            );
-        }
-        if main {
-            warn!("the main socket was removed or replaced; pgate cannot connect until Passgate restarts");
+        let (sockets, state) = (Arc::clone(&self.sockets), Arc::clone(&self.state));
+        let check = async move {
+            let looked = Arc::clone(&sockets);
+            let look = move || (looked.agent.newly_replaced(), looked.main.newly_replaced());
+            let (agent, main) = tokio::task::spawn_blocking(look)
+                .await
+                // Unknown counts as replaced (INV-11).
+                .unwrap_or_else(|_| (sockets.agent.mark_replaced(), false));
+            if agent {
+                warn!(
+                    "the SSH agent socket was removed or replaced, maybe by a program that relays requests; \
+                     no SSH signatures until Passgate restarts"
+                );
+            }
+            if main {
+                warn!("the main socket was removed or replaced; pgate cannot connect until Passgate restarts");
+            }
+            if sockets.agent.is_replaced() {
+                state.lock().await.ssh.end_all();
+            }
+        };
+        if tokio::spawn(check).await.is_err() {
+            self.sockets.agent.mark_replaced();
         }
     }
 
@@ -291,6 +302,12 @@ impl Daemon {
     #[cfg(any(test, feature = "insecure-dev"))]
     pub fn ssh_waiting(&self) -> usize {
         lock_approvals(&self.ssh_approvals).values().map(watch::Sender::receiver_count).sum()
+    }
+
+    /// Tabs that have an unlock, without looking after them first.
+    #[cfg(any(test, feature = "insecure-dev"))]
+    pub async fn ssh_unlocked_tabs(&self) -> usize {
+        self.state.lock().await.ssh.unlocks.tabs().count()
     }
 
     /// Records a refusal of a request whose key has no entry in the list, or
