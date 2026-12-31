@@ -199,12 +199,12 @@ Anything that runs in an unlocked tab can use that key. Read [docs/THREAT_MODEL.
 
 ```sh
 git config --global gpg.format ssh
-git config --global gpg.ssh.program pgate-ssh-sign
+git config --global gpg.ssh.program /usr/local/bin/pgate-ssh-sign
 git config --global user.signingkey ~/.ssh/passgate-github.pub
 git config --global commit.gpgsign true              # optional: sign every commit
 ```
 
-`--global` moves all your signing to Passgate at once. Leave it out to try one repository first. On GitHub, add the public key a second time, as a signing key. `pgate-ssh-sign` is installed next to `pgate`; if an app cannot find it, use `/usr/local/bin/pgate-ssh-sign`.
+`--global` moves all your signing to Passgate at once. Leave it out to try one repository first. On GitHub, add the public key a second time, as a signing key. `pgate-ssh-sign` is installed next to `pgate`. Use its full path: git apps started from the Dock do not look in `/usr/local/bin`.
 
 #### Not supported
 

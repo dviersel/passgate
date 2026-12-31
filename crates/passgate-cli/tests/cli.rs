@@ -577,7 +577,7 @@ fn ssh_create_prints_only_the_public_key_on_stdout() {
         "  IdentitiesOnly yes",
         "To sign git commits with this key:",
         "  git config --global gpg.format ssh",
-        "  git config --global gpg.ssh.program pgate-ssh-sign",
+        "  git config --global gpg.ssh.program /usr/local/bin/pgate-ssh-sign",
         "  git config --global user.signingkey ~/.ssh/github-work.pub",
     ] {
         assert!(err.lines().any(|l| l == line), "{line:?} not in {err}");

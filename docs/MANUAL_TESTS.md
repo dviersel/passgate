@@ -264,7 +264,7 @@ Expected: no dialog.
 1. In the repository (the commit email must be a verified address of your GitHub account):
    ```sh
    git config gpg.format ssh
-   git config gpg.ssh.program pgate-ssh-sign
+   git config gpg.ssh.program /usr/local/bin/pgate-ssh-sign
    git config user.signingkey ~/.ssh/passgate-test.pub
    ```
 2. In the F7 tab: `git commit -S --allow-empty -m "signed test"`. Expected: no dialog.

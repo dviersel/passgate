@@ -150,7 +150,7 @@ fn print_key(json_out: bool, key: &SshKeyInfo) {
          git config --global gpg.format ssh\n  \
          git config --global gpg.ssh.program {helper}\n  \
          git config --global user.signingkey ~/.ssh/{name}.pub",
-        helper = naming::SSH_SIGN_BINARY
+        helper = naming::SSH_SIGN_PATH
     );
 }
 
