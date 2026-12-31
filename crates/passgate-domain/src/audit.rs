@@ -56,12 +56,12 @@ pub struct AuditEvent {
     pub outcome: AuditOutcome,
 }
 
-/// Longest user name or namespace kept in a record; both come from the data
-/// to be signed, which the client chooses freely.
-const SIGNED_TEXT_MAX: usize = 128;
+/// Longest untrusted text kept in a record: a user name or namespace, which
+/// the client chooses freely, or an app's name or signing id.
+const UNTRUSTED_TEXT_MAX: usize = 128;
 
 fn describe_use(usage: &SshUse) -> String {
-    let text = |s: &str| truncate_chars(&escape_for_display(s), SIGNED_TEXT_MAX);
+    let text = |s: &str| truncate_chars(&escape_for_display(s), UNTRUSTED_TEXT_MAX);
     match usage {
         SshUse::Login { user } => format!("for login as {}", text(user)),
         SshUse::GitSignature => "for a git signature".to_owned(),
@@ -72,12 +72,15 @@ fn describe_use(usage: &SshUse) -> String {
 fn describe_tab(tab: Option<&Tab>) -> String {
     match tab {
         Some(Tab::Terminal { device, .. }) => format!("in ttys {device:#x}"),
-        // `escape_for_display` leaves `·` alone; `escape_name` escapes it, so
-        // no part can imitate another.
+        // `escape_for_display` leaves the separator `·` alone; `escape_name`
+        // escapes it.
         Some(Tab::App { name, signature, .. }) => {
             let (signer, id) = signature.signer_and_id();
-            let parts: Vec<String> =
-                [Some(name.as_str()), Some(signer), id].into_iter().flatten().map(escape_name).collect();
+            let parts: Vec<String> = [Some(name.as_str()), Some(signer), id]
+                .into_iter()
+                .flatten()
+                .map(|s| truncate_chars(&escape_name(s), UNTRUSTED_TEXT_MAX))
+                .collect();
             format!("in app {}", parts.join(" · "))
         }
         None => "without a tab".to_owned(),
@@ -146,6 +149,7 @@ mod tests {
     use super::*;
     use crate::identity::CodeSignature;
     use crate::operation::ItemKind;
+    use crate::sanitize::DOT_LETTERS;
     use crate::ssh::KeyFingerprint;
 
     #[test]
@@ -184,6 +188,13 @@ mod tests {
                 assert_eq!((fields.len(), fields[1]), (3, "2ZEFAR8TH3"), "{d}");
             }
         }
+        for c in DOT_LETTERS {
+            let d = in_app(&format!("X {c} Apple"), signed(&format!("a {c} b")));
+            assert!(!d.contains(*c), "{d}");
+        }
+        let long = "x".repeat(10_000);
+        let d = in_app(&long, signed(&long));
+        assert!(d.contains("x… · 2ZEFAR8TH3 · x") && d.ends_with("x…") && d.chars().count() < 300, "{}", d.len());
         let namespace = format!("a\n{}", "x".repeat(10_000));
         let d = describe_operation(&sign(SshUse::OtherSignature { namespace }, None));
         assert!(d.contains(r#"data for "a\u{000A}x"#) && d.ends_with("without a tab"), "{d}");

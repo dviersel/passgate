@@ -170,9 +170,9 @@ fn duration_words(secs: u64) -> String {
 ///
 /// The name is that of the bundle's folder, which anyone can choose, and the
 /// developer chooses the signing id. So the part nobody can choose comes
-/// right after the name, and `·`, which [`escape_name`] escapes, separates
-/// the parts: neither text can imitate another part. Each has its own
-/// budget, so a long one cannot push the others, or the duration, out of the
+/// right after the name. `·` separates the parts; [`escape_name`] escapes it
+/// in each of them, with the letters it lists as drawing like it (not every
+/// possible look-alike). Each part has its own budget, so a long one cannot push the others, or the duration, out of the
 /// line.
 fn app_place(app: &str, signature: &CodeSignature) -> String {
     let (signer, id) = signature.signer_and_id();

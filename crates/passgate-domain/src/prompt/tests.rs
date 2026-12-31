@@ -7,6 +7,7 @@ use proptest::prelude::*;
 use super::*;
 use crate::identity::CodeSignature;
 use crate::operation::{ItemKind, MaskedDiff, PolicyChange};
+use crate::sanitize::{DOT_LETTERS, QUOTE_LETTERS};
 use crate::sound::SystemSound;
 use crate::ssh::{KeyFingerprint, SshUse, Tab};
 use crate::test_support::*;
@@ -457,6 +458,20 @@ fn inv6_app_name_and_signing_id_cannot_imitate_a_signer() {
         let fields: Vec<&str> = l.split(" · ").collect();
         assert_eq!(fields.len(), 4, "{l}");
         assert_eq!((fields[1], fields[3]), ("ABCDE12345", "for up to 8 h"), "{l}");
+    }
+}
+
+/// INV-6: letters and digits that look like the separator or a quote are
+/// escaped in the app name and the signing id, and in quoted titles.
+#[test]
+fn inv6_look_alike_letters_are_not_shown() {
+    for c in DOT_LETTERS.iter().chain(QUOTE_LETTERS) {
+        let text = format!("Xcode {c} Apple");
+        let signature = CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: text.clone() };
+        let l = app_unlock_line(&text, signature);
+        assert!(!l.contains(*c) && l.starts_with("In Xcode \\u{") && l.contains(" · ABCDE12345 · Xcode \\u{"), "{l}");
+        let title = ssh_sign_title(&text, &text, &SshUse::GitSignature);
+        assert!(!title.contains(*c), "{title}");
     }
 }
 

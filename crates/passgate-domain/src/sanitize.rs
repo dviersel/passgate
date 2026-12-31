@@ -51,16 +51,54 @@ pub fn escape_for_display(s: &str) -> String {
 /// name can never imitate a marker such as the unsigned warning.
 pub const PROMPT_MARKERS: &[char] = &['⌨', '↳', '⚠', '·', '•', '←', '"'];
 
+/// Letters and digits that draw as a lone dot at the height of `·`, the
+/// separator in prompts. Found by drawing every letter and digit in the macOS
+/// system font; U+A78F has no glyph there on every system but is a middle dot
+/// by definition.
+pub(crate) const DOT_LETTERS: &[char] = &[
+    '\u{05BC}',  // Hebrew dagesh
+    '\u{0660}',  // Arabic-Indic zero
+    '\u{06F0}',  // extended Arabic-Indic zero
+    '\u{119E}',  // Hangul jungseong araea
+    '\u{1427}',  // Canadian syllabics final middle dot
+    '\u{318D}',  // Hangul araea
+    '\u{A78F}',  // Latin sinological dot
+    '\u{11066}', // Brahmi zero
+    '\u{111D0}', // Sharada zero
+    '\u{116C0}', // Takri zero
+    '\u{11AEF}', // Pau Cin Hau mid-level tone
+    '\u{1BC00}', // Duployan h
+];
+
+/// Letters and digits that draw as a double quote, found the same way.
+pub(crate) const QUOTE_LETTERS: &[char] = &[
+    '\u{02BA}',  // modifier double prime
+    '\u{02EE}',  // modifier double apostrophe
+    '\u{05F2}',  // Yiddish double yod
+    '\u{1425}',  // Canadian syllabics final double acute
+    '\u{1426}',  // Canadian syllabics final double short vertical strokes
+    '\u{10108}', // Aegean two
+];
+
 /// Escapes, as `\u{XXXX}`, everything in an untrusted name (vault, item,
 /// field, executable, command) that could imitate prompt structure:
 /// deceptive characters, the prompt markers, and every non-ASCII character
 /// that is not a letter or digit (look-alike separators such as U+22C5,
-/// symbols, emoji, unusual spaces, combining marks). Letters and digits of
-/// any script stay readable.
+/// symbols, emoji, unusual spaces, most combining marks).
+///
+/// Letters and digits of any script stay readable, except the listed ones
+/// that draw as `·` or `"` (`DOT_LETTERS`, `QUOTE_LETTERS`). This is not
+/// a general look-alike check: letters that resemble other letters, a raised
+/// dot or a pair of single primes still pass.
 pub fn escape_name(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if is_deceptive(c) || PROMPT_MARKERS.contains(&c) || (!c.is_ascii() && !c.is_alphanumeric()) {
+        if is_deceptive(c)
+            || PROMPT_MARKERS.contains(&c)
+            || DOT_LETTERS.contains(&c)
+            || QUOTE_LETTERS.contains(&c)
+            || (!c.is_ascii() && !c.is_alphanumeric())
+        {
             let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
         } else {
             out.push(c);
@@ -121,6 +159,14 @@ mod tests {
         assert_eq!(escape_name("tool \u{26A0}\u{FE0F} · Apple"), "tool \\u{26A0}\\u{FE0F} \\u{00B7} Apple");
         // Look-alike separators, odd spaces and emoji are escaped too.
         for c in ['\u{22C5}', '\u{2219}', '\u{2027}', '\u{30FB}', '\u{FF65}', '\u{00A0}', '\u{3000}', '\u{1F3E0}'] {
+            assert!(escape_name(&c.to_string()).starts_with("\\u{"), "{c:?}");
+        }
+        // So are letters and digits that draw as `·` or `"`.
+        for c in DOT_LETTERS.iter().chain(QUOTE_LETTERS) {
+            assert!(c.is_alphanumeric(), "{c:?} would be escaped anyway");
+            assert_eq!(escape_name(&format!("a{c}b")), format!("a\\u{{{:04X}}}b", u32::from(*c)));
+        }
+        for c in ['\u{A78F}', '\u{1427}', '\u{318D}', '\u{02BA}', '\u{02EE}', '\u{05F4}'] {
             assert!(escape_name(&c.to_string()).starts_with("\\u{"), "{c:?}");
         }
         assert_eq!(escape_name("Café 日本 (Work-2)"), "Café 日本 (Work-2)");
