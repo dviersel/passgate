@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc fa762d7bde842165df626b4cee1ef0542daa904dd36dc0c5a8ded8febed33aca # shrinks to n = 1, len = 1
+cc 4f297314fe2c6fbb14f6ace77938b10beea91acbd5a5323adb7eb465d0d15494 # shrinks to op = SshSign { title: "", vault: "", fingerprint: KeyFingerprint("SHA256:abc"), usage: Login { user: "" }, tab: Some(App { pid: 2, pid_version: 3, executable: "/x", name: "", signature: Apple { signing_id: "com.apple.bash" } }), unlock_secs: 1, program: None }, who = ProcessIdentity { pid: 1, pid_version: 1, executable: "/bin/bash", code_signature: Signed { team_id: "", signing_id: "com.apple.fake" }, ancestors: [ProcessSummary { pid: 900, name: "claude" }, ProcessSummary { pid: 800, name: "zsh" }, ProcessSummary { pid: 700, name: "Terminal" }] }

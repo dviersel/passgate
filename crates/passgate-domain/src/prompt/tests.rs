@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use proptest::prelude::*;
 
 use super::*;
-use crate::identity::CodeSignature;
+use crate::identity::{CodeSignature, ELIDED_PID, ProcessIdentity, ProcessSummary};
 use crate::operation::{ItemKind, MaskedDiff, PolicyChange};
 use crate::sanitize::{DOT_LETTERS, QUOTE_LETTERS};
 use crate::sound::SystemSound;
@@ -300,6 +300,34 @@ fn ssh_chain_shows_all_of_up_to_five_names() {
     assert_eq!(chain_of(&[], Some("claude")), "↳ … ← claude");
 }
 
+/// A process name: ordinary, long, hostile or random.
+fn arb_name() -> impl Strategy<Value = String> {
+    prop_oneof![
+        prop::sample::select(vec!["claude", "zsh", "-zsh", "node", "launchd", "x · y", "\u{202E}evil", "…"])
+            .prop_map(str::to_owned),
+        "[a-c]{25,80}",
+        "-[a-c]{25,80}",
+        "[^/\\x00]{1,40}",
+    ]
+}
+
+/// A requester with a chain of any length, partly elided, and a program that
+/// is mostly one of the processes in it.
+fn arb_requester_and_program() -> impl Strategy<Value = (ProcessIdentity, String)> {
+    let pid = prop_oneof![8 => 100u32..1000, 1 => Just(1), 1 => Just(ELIDED_PID)];
+    let ancestors = prop::collection::vec((pid, arb_name()), 0..12);
+    (arb_identity(), arb_name(), ancestors, any::<prop::sample::Index>(), arb_name()).prop_map(
+        |(mut who, exe, ancestors, pick, other)| {
+            who.executable = PathBuf::from(format!("/opt/{exe}"));
+            who.ancestors = ancestors.into_iter().map(|(pid, name)| ProcessSummary { pid, name }).collect();
+            let mut names = vec![who.name(), other];
+            names.extend(who.ancestors.iter().filter(|a| a.pid != ELIDED_PID).map(|a| a.name.clone()));
+            let program = pick.get(&names).trim_start_matches('-').to_owned();
+            (who, program)
+        },
+    )
+}
+
 proptest! {
     #[test]
     fn prop_more_marker_count_is_exact(n in 1usize..60, len in 1usize..200) {
@@ -322,30 +350,33 @@ proptest! {
         let text = a.render();
         prop_assert!(text.chars().count() <= MAX_PROMPT_CHARS);
         prop_assert!(a.body_lines.iter().all(|l| l.chars().count() <= MAX_LINE_CHARS));
+        // The signature is stated on the requester line. Other lines may name
+        // another signer (the application an unlock is for).
+        let pid_suffix = format!(" · pid {}", who.pid);
+        let requester: Vec<&String> = a.body_lines.iter().filter(|l| l.ends_with(&pid_suffix)).collect();
+        prop_assert_eq!(requester.len(), 1);
+        let line = requester[0];
         match &who.code_signature {
             CodeSignature::Apple { .. } => {
-                prop_assert!(text.contains(REQUESTER_MARK));
-                prop_assert!(text.contains(" · Apple · "));
-                prop_assert!(!text.contains(UNSIGNED_MARK));
+                prop_assert!(line.contains(REQUESTER_MARK));
+                prop_assert!(line.contains(" · Apple · "));
+                prop_assert!(!line.contains(UNSIGNED_MARK));
             }
             CodeSignature::Signed { team_id, .. } if team_id.is_empty() => {
-                prop_assert!(!text.contains(" · Apple · "), "a team-less signature is never labelled Apple");
-                prop_assert!(text.contains(" · UNSIGNED · "));
+                prop_assert!(!line.contains(" · Apple · "), "a team-less signature is never labelled Apple");
+                prop_assert!(line.contains(" · UNSIGNED · "));
             }
             CodeSignature::Unsigned => {
-                prop_assert!(text.contains(&crate::sanitize::escape_name(&who.executable.display().to_string())));
-                prop_assert!(text.contains(" · UNSIGNED · "));
-                prop_assert!(text.contains(UNSIGNED_MARK));
+                prop_assert!(line.contains(&crate::sanitize::escape_name(&who.executable.display().to_string())));
+                prop_assert!(line.contains(" · UNSIGNED · "));
+                prop_assert!(line.contains(UNSIGNED_MARK));
             }
             CodeSignature::Signed { team_id, .. } => {
-                prop_assert!(text.contains(REQUESTER_MARK));
-                prop_assert!(!text.contains(UNSIGNED_MARK));
-                prop_assert!(text.contains(&crate::sanitize::escape_name(team_id)));
+                prop_assert!(line.contains(REQUESTER_MARK));
+                prop_assert!(!line.contains(UNSIGNED_MARK));
+                prop_assert!(line.contains(&crate::sanitize::escape_name(team_id)));
             }
         }
-        let pid_suffix = format!(" · pid {}", who.pid);
-        let requester_ends_with_pid = a.body_lines.iter().any(|l| l.ends_with(&pid_suffix));
-        prop_assert!(requester_ends_with_pid);
         prop_assert!(!a.title.is_empty());
         if let Operation::Read { targets } = &op {
             for t in targets.iter().take(MAX_ITEM_LINES) {
@@ -357,6 +388,23 @@ proptest! {
                 prop_assert!(text.contains(&needle));
             }
         }
+    }
+
+    #[test]
+    fn inv6_prop_program_is_shown((who, program) in arb_requester_and_program()) {
+        let p = prompt_for(&request(1, who.clone(), sign(git_login(), None, 0, Some(&program))));
+        let pid_suffix = format!(" · pid {}", who.pid);
+        let requester = p.body_lines.iter().find(|l| l.ends_with(&pid_suffix)).unwrap();
+        let chain = p.body_lines.iter().find(|l| l.starts_with(CHAIN_MARK));
+        // A login shell keeps its leading `-` in the chain.
+        let forms = [name(&program), name(&format!("-{program}"))];
+        let shown = |l: &String| forms.iter().any(|f| l.contains(f));
+        // The requester line shortens a long path in the middle, so only the
+        // end of the requester's own name is certain to be there.
+        let escaped = crate::sanitize::escape_name(&program);
+        let end: String = escaped.chars().skip(escaped.chars().count().saturating_sub(20)).collect();
+        let is_requester = program == who.name() && requester.contains(&end);
+        prop_assert!(chain.is_some_and(shown) || shown(requester) || is_requester, "{program:?}: {}", p.render());
     }
 
     #[test]
