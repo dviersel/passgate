@@ -881,6 +881,23 @@ async fn no_prompt_while_the_screen_is_locked() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_prompt_while_not_logged_in_to_proton() {
+    let (h, key) = unlocked().await;
+    h.vault.set_logged_in(false).await;
+    h.in_tab(Some(tab(2)));
+    assert_refused(&h, &key, &login(&key, "nobody"), "the key could not be read").await;
+    h.in_tab(None);
+    assert_refused(&h, &key, &login(&key, "nobody"), "nor without a tab").await;
+    h.in_tab(Some(tab(1)));
+    assert_covered(&h, &key, "an unlock needs no Proton").await;
+    h.vault.set_logged_in(true).await;
+    h.in_tab(Some(tab(2)));
+    assert_prompts(&h, &key, "logged in again").await;
+    let refused = |l: &&String| l.contains("NotLoggedIn") && l.contains(r#"login as "nobody""#);
+    assert_eq!(audit(&h).await.iter().filter(refused).count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn three_cancels_block_the_tab_even_with_new_ssh_processes() {
     let (h, key) = with_key().await;
     for _ in 0..3 {

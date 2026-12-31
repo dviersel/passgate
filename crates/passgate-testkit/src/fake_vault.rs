@@ -153,6 +153,11 @@ impl FakeVault {
         self.panic_on_read.store(true, Ordering::SeqCst);
     }
 
+    /// Loses the Proton session, or gets it back, without a logout.
+    pub async fn set_logged_in(&self, logged_in: bool) {
+        self.state.lock().await.logged_in = logged_in;
+    }
+
     /// Titles of trashed items (test inspection).
     pub async fn trashed_titles(&self) -> Vec<String> {
         self.state.lock().await.trashed.iter().map(|i| i.title.clone()).collect()

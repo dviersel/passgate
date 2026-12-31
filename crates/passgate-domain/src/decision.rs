@@ -42,6 +42,8 @@ pub enum DenyReason {
     ClientGone,
     /// The screen is locked, so nobody is there to approve a signature.
     ScreenLocked,
+    /// No Proton session, so the SSH key could not be read after an approval.
+    NotLoggedIn,
     /// The SSH key is not offered, or its item is gone or has another name
     /// than the prompt showed (INV-6).
     SshKeyUnavailable,

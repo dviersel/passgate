@@ -351,6 +351,8 @@ impl Daemon {
                     return None;
                 }
             };
+            // Without a Proton session the touch would be for nothing.
+            let logged_in = self.c.vault.status().await.is_ok_and(|s| s.logged_in);
             let next = {
                 let mut st = self.state.lock().await;
                 // With a full audit buffer an unlock would push out records.
@@ -370,6 +372,8 @@ impl Daemon {
                         st.pending_audit.push(event);
                     }
                     Next::Signed(signed)
+                } else if !logged_in {
+                    Next::Refuse(DenyReason::NotLoggedIn)
                 } else {
                     let may_unlock = client.tab.is_some() && usage.may_unlock() && st.ssh.session.is_some();
                     let unlock_secs = if may_unlock { policy_secs } else { 0 };

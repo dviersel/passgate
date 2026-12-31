@@ -45,6 +45,7 @@ pub(crate) fn denied(reason: DenyReason) -> Response {
         DenyReason::UnidentifiedRequester => "cannot identify the requesting process",
         DenyReason::ClientGone => "the client left",
         DenyReason::ScreenLocked => "the screen is locked",
+        DenyReason::NotLoggedIn => "not logged in; run `pgate login`",
         DenyReason::SshKeyUnavailable => "the SSH key is not available",
         DenyReason::SshSession => "this SSH session may not use the key",
         DenyReason::InternalError => "denied because of an internal error (see daemon log)",
