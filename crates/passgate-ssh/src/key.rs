@@ -30,7 +30,7 @@ const MAX_COMMENT_CHARS: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum KeyError {
     /// A key type (or cipher) Passgate does not handle, by its SSH name.
-    #[error("unsupported SSH key: {0} (use Ed25519 or ECDSA)")]
+    #[error("unsupported SSH key: {0} (use Ed25519 or ECDSA){note}", note = post_quantum_note(.0))]
     Unsupported(String),
     /// The key needs a passphrase.
     #[error("the private key is encrypted and needs a passphrase")]
@@ -41,6 +41,10 @@ pub enum KeyError {
     /// Not a well-formed OpenSSH key.
     #[error("not a valid OpenSSH key")]
     Malformed,
+}
+
+fn post_quantum_note(name: &str) -> &'static str {
+    if name == "ssh-mldsa44-ed25519" { "; post-quantum keys are not supported yet" } else { "" }
 }
 
 /// The public half of a key. Every text field is free of line breaks.
@@ -116,6 +120,12 @@ impl SigningKey {
         let signature: Signature = key.key_data().try_sign(PROBE).map_err(|_| KeyError::Malformed)?;
         key.public_key().key_data().verify(PROBE, &signature).map_err(|_| KeyError::Malformed)?;
         Ok(Self(key))
+    }
+
+    /// The key's own comment, unaltered, to check before it is kept;
+    /// `None` if it is not UTF-8.
+    pub fn comment(&self) -> Option<&str> {
+        self.0.comment().as_str().ok()
     }
 
     /// Replaces the comment. Check it with [`comment_problem`] first.
@@ -325,6 +335,20 @@ mod tests {
         for name in ["ssh-rsa", "ssh-dss", "ssh-mldsa44-ed25519", "sk-ssh-ed25519@openssh.com"] {
             assert_eq!(refusal(&container("none", "none", &[], name)), Some(KeyError::Unsupported(name.into())));
         }
+    }
+
+    #[test]
+    fn post_quantum_keys_are_refused_as_not_supported_yet() {
+        let pq = KeyError::Unsupported("ssh-mldsa44-ed25519".into()).to_string();
+        assert!(pq.ends_with("post-quantum keys are not supported yet"), "{pq}");
+        let rsa = KeyError::Unsupported("ssh-rsa".into()).to_string();
+        assert_eq!(rsa, "unsupported SSH key: ssh-rsa (use Ed25519 or ECDSA)");
+    }
+
+    #[test]
+    fn own_comment_is_returned_unaltered() {
+        let key = SigningKey::generate_ed25519("ok").unwrap().with_comment("a\nb");
+        assert_eq!(key.comment(), Some("a\nb"));
     }
 
     #[test]

@@ -39,6 +39,7 @@ use crate::audit::AuditLog;
 use crate::clock::Clock;
 use crate::conn::{Conn, REQUEST_READ_TIMEOUT};
 use crate::policy_store::PolicyStore;
+use crate::ssh::offered::OfferedKeys;
 
 /// Total time budget for one connection (login gets [`LOGIN_TIMEOUT`]).
 pub const CONNECTION_TIMEOUT: Duration = Duration::from_secs(90);
@@ -85,6 +86,8 @@ pub struct Daemon {
     pub(crate) state: Mutex<State>,
     pub(crate) policy_store: PolicyStore,
     pub(crate) audit: AuditLog,
+    /// The one list of offered SSH keys: changes are atomic within it.
+    pub(crate) offered: Arc<OfferedKeys>,
     pub(crate) prompt_gate: Semaphore,
     pub(crate) waiting: AtomicUsize,
     /// Requests currently being served; the key is kept while > 0.
@@ -105,6 +108,7 @@ impl Daemon {
         }
         Ok(Self {
             insecure: !c.approval.is_production(),
+            offered: Arc::new(OfferedKeys::new(Arc::clone(&c.keys))),
             c,
             state: Mutex::new(State {
                 grants: GrantSet::new(),

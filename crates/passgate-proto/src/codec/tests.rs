@@ -43,6 +43,18 @@ fn all_client_msgs() -> Vec<ClientMsg> {
         ClientMsg::Request(Request::PolicyShow),
         ClientMsg::Request(Request::PolicySet(PolicyChange::GrantTtl(10))),
         ClientMsg::Request(Request::AuditTail { n: 5 }),
+        ClientMsg::Request(Request::SshCreate { vault: "V".into(), title: "T".into(), comment: None }),
+        ClientMsg::Request(Request::SshImport {
+            vault: "V".into(),
+            title: "T".into(),
+            comment: Some("c".into()),
+            private_key: SecretValue::new("k".into()),
+            passphrase: Some(SecretValue::new("p".into())),
+        }),
+        ClientMsg::Request(Request::SshAdd { reference: r("pass://V/I") }),
+        ClientMsg::Request(Request::SshRemove { reference: r("pass://V/I") }),
+        ClientMsg::Request(Request::SshList),
+        ClientMsg::Request(Request::SshLock),
         ClientMsg::PromptAnswer(SecretValue::new("123456".into())),
     ]
 }
@@ -54,6 +66,15 @@ fn all_daemon_msgs() -> Vec<DaemonMsg> {
         allow_writes: false,
         prompt_sound: None,
         prompt_sound_repeat_secs: 0,
+        ssh_unlock_secs: 28800,
+    };
+    let key = SshKeyInfo {
+        title: "T".into(),
+        vault: "V".into(),
+        algorithm: "ssh-ed25519".into(),
+        fingerprint: "SHA256:x".into(),
+        public_key: "ssh-ed25519 AAAA".into(),
+        unlocked_here: false,
     };
     vec![
         DaemonMsg::Progress("waiting".into()),
@@ -88,6 +109,8 @@ fn all_daemon_msgs() -> Vec<DaemonMsg> {
         }])),
         DaemonMsg::Response(Response::Audit(vec!["line".into()])),
         DaemonMsg::Response(Response::Created { id: "x".into() }),
+        DaemonMsg::Response(Response::SshKey(Box::new(key.clone()))),
+        DaemonMsg::Response(Response::SshKeys(vec![key])),
         DaemonMsg::Response(Response::Error { code: ErrorCode::Denied, message: "no".into() }),
     ]
 }

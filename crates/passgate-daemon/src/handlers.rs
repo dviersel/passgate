@@ -22,9 +22,16 @@ use crate::Daemon;
 use crate::access::ApprovalMode;
 use crate::conn::Conn;
 use crate::policy_store::strictest;
+use crate::ssh::keys::{self, SshJob};
 
-fn err(code: ErrorCode, message: impl Into<String>) -> Response {
+pub(crate) fn err(code: ErrorCode, message: impl Into<String>) -> Response {
     Response::Error { code, message: message.into() }
+}
+
+/// A request after the checks that need no approval.
+enum Work {
+    Item(Request),
+    Ssh(SshJob),
 }
 
 fn denied(reason: DenyReason) -> Response {
@@ -41,7 +48,7 @@ fn denied(reason: DenyReason) -> Response {
     err(ErrorCode::Denied, msg)
 }
 
-fn vault_err(e: &VaultError) -> Response {
+pub(crate) fn vault_err(e: &VaultError) -> Response {
     match e {
         VaultError::NotFound(_) | VaultError::Ambiguous(_) => err(ErrorCode::NotFound, e.to_string()),
         VaultError::NotLoggedIn => err(ErrorCode::NotLoggedIn, e.to_string()),
@@ -60,6 +67,7 @@ fn policy_info(p: &Policy) -> PolicyInfo {
         allow_writes: p.allow_writes(),
         prompt_sound: p.prompt_sound(),
         prompt_sound_repeat_secs: p.prompt_sound_repeat().map_or(0, |d| d.as_secs()),
+        ssh_unlock_secs: p.ssh_unlock().as_secs(),
     }
 }
 
@@ -110,7 +118,12 @@ fn check_kind_fields(n: &NewItem) -> Result<(), Response> {
 /// Maps a wire request to the domain operation.
 fn operation_for(req: &Request) -> Result<Operation, Response> {
     Ok(match req {
-        Request::Status | Request::PolicyShow => unreachable!("handled without approval"),
+        Request::Status | Request::PolicyShow | Request::SshLock => unreachable!("handled without approval"),
+        Request::SshCreate { .. }
+        | Request::SshImport { .. }
+        | Request::SshAdd { .. }
+        | Request::SshRemove { .. }
+        | Request::SshList => unreachable!("prepared by ssh::keys"),
         Request::Login => Operation::Login,
         Request::Logout => Operation::Logout,
         Request::ListVaults => Operation::ListVaults,
@@ -210,10 +223,22 @@ impl Daemon {
                     .unwrap_or_default();
                 return Response::Policy(policy_info(&p));
             }
+            // Task 7 gives this unlocks to drop.
+            Request::SshLock => return Response::Ok,
             _ => {}
         }
-        let op = match operation_for(&request) {
-            Ok(op) => op,
+        // Taken before the approval: a logout in between voids it.
+        let clears = self.offered.clears();
+        let work = match request {
+            Request::SshCreate { .. }
+            | Request::SshImport { .. }
+            | Request::SshAdd { .. }
+            | Request::SshRemove { .. }
+            | Request::SshList => keys::prepare(request).await.map(|(op, job)| (op, Work::Ssh(job))),
+            other => operation_for(&other).map(|op| (op, Work::Item(other))),
+        };
+        let (op, work) = match work {
+            Ok(w) => w,
             Err(r) => return r,
         };
         let requester = match identity {
@@ -235,9 +260,9 @@ impl Daemon {
         };
         let req =
             AccessRequest { id: self.next_request_id(), requester, operation: op, received_at: self.c.clock.mono() };
-        match request {
-            Request::Login => self.login(&req, conn).await,
-            Request::Logout => self.logout(&req, conn).await,
+        match work {
+            Work::Item(Request::Login) => self.login(&req, conn).await,
+            Work::Item(Request::Logout) => self.logout(&req, conn).await,
             other => {
                 if !self.c.vault.status().await.is_ok_and(|s| s.logged_in) {
                     return err(ErrorCode::NotLoggedIn, "not logged in; run `pgate login`");
@@ -245,7 +270,10 @@ impl Daemon {
                 if let Err(reason) = self.authorize(&req, conn).await {
                     return denied(reason);
                 }
-                self.serve_request(other).await
+                match other {
+                    Work::Item(request) => self.serve_request(request).await,
+                    Work::Ssh(job) => self.serve_ssh(job, clears).await,
+                }
             }
         }
     }
@@ -303,14 +331,19 @@ impl Daemon {
             Request::Edit { reference, changes } => {
                 v.edit(&reference, changes).await.map_or_else(|e| vault_err(&e), |()| Response::Ok)
             }
-            Request::Delete { reference } => {
-                v.delete(&reference).await.map_or_else(|e| vault_err(&e), |()| Response::Ok)
-            }
+            Request::Delete { reference } => self.delete_item(&reference).await,
             Request::PolicySet(change) => self.set_policy(change).await,
             Request::AuditTail { n } => self.audit_tail(n),
-            Request::Status | Request::PolicyShow | Request::Login | Request::Logout => {
-                err(ErrorCode::BadRequest, "unexpected request")
-            }
+            Request::Status
+            | Request::PolicyShow
+            | Request::Login
+            | Request::Logout
+            | Request::SshCreate { .. }
+            | Request::SshImport { .. }
+            | Request::SshAdd { .. }
+            | Request::SshRemove { .. }
+            | Request::SshList
+            | Request::SshLock => err(ErrorCode::BadRequest, "unexpected request"),
         }
     }
 
@@ -361,8 +394,8 @@ impl Daemon {
             return denied(self.deny(req, reason).await);
         }
         if !enrolled {
-            let keys = Arc::clone(&self.c.keys);
-            match tokio::task::spawn_blocking(move || keys.enroll()).await {
+            let (keys, offered) = (Arc::clone(&self.c.keys), Arc::clone(&self.offered));
+            match tokio::task::spawn_blocking(move || offered.clear_with(|| keys.enroll())).await {
                 Ok(Ok(key)) => self.c.key_cell.set(key),
                 _ => return denied(self.deny(req, DenyReason::InternalError).await),
             }
@@ -418,8 +451,8 @@ impl Daemon {
         }
         let remote = self.c.vault.logout().await;
         self.lock_now().await;
-        let keys = Arc::clone(&self.c.keys);
-        let destroyed = tokio::task::spawn_blocking(move || keys.destroy()).await;
+        let (keys, offered) = (Arc::clone(&self.c.keys), Arc::clone(&self.offered));
+        let destroyed = tokio::task::spawn_blocking(move || offered.clear_with(|| keys.destroy())).await;
         self.audit.wipe();
         self.policy_store.wipe();
         self.state.lock().await.policy = Some(strictest());

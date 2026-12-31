@@ -10,6 +10,7 @@ mod commands;
 mod envfile;
 mod envimport;
 mod exit;
+mod ssh;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -77,6 +78,9 @@ enum Command {
     /// Env file commands.
     #[command(subcommand)]
     Env(EnvCmd),
+    /// SSH key commands: keys offered to ssh and git through Passgate's agent.
+    #[command(subcommand)]
+    Ssh(SshCmd),
     /// Policy commands.
     #[command(subcommand)]
     Policy(PolicyCmd),
@@ -173,6 +177,53 @@ enum EnvCmd {
         #[arg(long = "type", value_enum, default_value = "custom")]
         kind: commands::KindArg,
     },
+}
+
+#[derive(Subcommand)]
+enum SshCmd {
+    /// Generate a key in the daemon, store it as a new item and offer it.
+    /// Prints the public key.
+    Create {
+        /// Vault.
+        #[arg(long)]
+        vault: String,
+        /// Item title.
+        #[arg(long)]
+        title: String,
+        /// Key type.
+        #[arg(long = "type", value_enum, default_value = "ed25519")]
+        kind: ssh::KeyTypeArg,
+        /// Public key comment (default: the title).
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Store the OpenSSH private key on stdin as a new item and offer it.
+    /// Prints the public key.
+    Import {
+        /// Vault.
+        #[arg(long)]
+        vault: String,
+        /// Item title.
+        #[arg(long)]
+        title: String,
+        /// Public key comment (default: the key's own).
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Offer the key of an existing SSH key item. Prints the public key.
+    Add {
+        /// pass://<vault>/<item>
+        reference: String,
+    },
+    /// Stop offering a key; the item stays in Proton Pass.
+    Remove {
+        /// pass://<vault>/<item>
+        reference: String,
+    },
+    /// List the offered keys (needs approval).
+    List,
+    /// Drop all SSH unlocks.
+    Lock,
 }
 
 #[derive(Subcommand)]

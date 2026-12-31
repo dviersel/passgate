@@ -14,7 +14,7 @@ use serde_json::json;
 use zeroize::Zeroizing;
 
 use crate::exit::Failure;
-use crate::{AuditCmd, Cli, Command, EnvCmd, ItemCmd, PolicyCmd, VaultCmd, client, envfile, envimport};
+use crate::{AuditCmd, Cli, Command, EnvCmd, ItemCmd, PolicyCmd, VaultCmd, client, envfile, envimport, ssh};
 
 /// `--type` values.
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -37,7 +37,7 @@ impl From<KindArg> for ItemKind {
     }
 }
 
-fn parse_ref(s: &str, need_field: bool) -> Result<ItemRef, Failure> {
+pub(crate) fn parse_ref(s: &str, need_field: bool) -> Result<ItemRef, Failure> {
     let r = if need_field { ItemRef::parse_field(s) } else { ItemRef::parse(s) };
     r.map_err(|e| Failure::bad_request(format!("invalid reference: {e}")))
 }
@@ -49,7 +49,7 @@ pub(crate) async fn call(socket: &Path, req: Request) -> Result<Response, Failur
     }
 }
 
-fn print_json(v: &serde_json::Value) {
+pub(crate) fn print_json(v: &serde_json::Value) {
     println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
 }
 
@@ -65,6 +65,7 @@ fn print_policy(json_out: bool, p: &PolicyInfo) {
             0 => println!("prompt-sound-repeat  once"),
             n => println!("prompt-sound-repeat  every {n} s"),
         }
+        println!("ssh-unlock           {} s", p.ssh_unlock_secs);
     }
 }
 
@@ -72,6 +73,7 @@ fn policy_json(p: &PolicyInfo) -> serde_json::Value {
     json!({
         "grant_ttl_secs": p.grant_ttl_secs, "allow_run": p.allow_run, "allow_writes": p.allow_writes,
         "prompt_sound": p.prompt_sound.map(SystemSound::name), "prompt_sound_repeat_secs": p.prompt_sound_repeat_secs,
+        "ssh_unlock_secs": p.ssh_unlock_secs,
     })
 }
 
@@ -229,6 +231,7 @@ pub async fn run(cli: Cli) -> Result<(), Failure> {
             call(&socket, Request::Delete { reference }).await?;
             eprintln!("Item moved to trash.");
         }
+        Command::Ssh(cmd) => return ssh::run(&socket, j, cmd).await,
         Command::Policy(PolicyCmd::Show) => match call(&socket, Request::PolicyShow).await? {
             Response::Policy(p) => print_policy(j, &p),
             r => return Err(Failure::unexpected(&r)),

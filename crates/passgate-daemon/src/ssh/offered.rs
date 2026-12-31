@@ -8,6 +8,7 @@
 //!
 //! The methods block, like [`KeyGuard`]'s: call them from `spawn_blocking`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use passgate_backend_api::{KeyError, KeyGuard};
@@ -47,6 +48,8 @@ pub struct OfferedKeys {
     guard: Arc<dyn KeyGuard>,
     /// Held from load to save, so that no change is lost.
     changing: Mutex<()>,
+    /// How often the list was cleared.
+    clears: AtomicU64,
 }
 
 fn unreadable() -> KeyError {
@@ -56,7 +59,7 @@ fn unreadable() -> KeyError {
 impl OfferedKeys {
     /// The list kept by `guard`.
     pub fn new(guard: Arc<dyn KeyGuard>) -> Self {
-        Self { guard, changing: Mutex::new(()) }
+        Self { guard, changing: Mutex::new(()), clears: AtomicU64::new(0) }
     }
 
     /// The offered keys; empty if none were stored since enrolment.
@@ -71,12 +74,32 @@ impl OfferedKeys {
         if valid { Ok(stored.keys) } else { Err(unreadable()) }
     }
 
-    /// Adds `key`, or replaces the entry of the same item.
-    pub fn put(&self, key: OfferedKey) -> Result<(), KeyError> {
+    /// How often the list was cleared. Take this before a request is
+    /// approved and hand it to [`Self::put`].
+    pub fn clears(&self) -> u64 {
+        self.clears.load(Ordering::SeqCst)
+    }
+
+    /// Runs `wipe` (which destroys or replaces the key, and with it the
+    /// stored list) while no change is in progress, so that none can write
+    /// the old list back.
+    pub fn clear_with<T>(&self, wipe: impl FnOnce() -> T) -> T {
+        let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        self.clears.fetch_add(1, Ordering::SeqCst);
+        wipe()
+    }
+
+    /// Adds `key`, or replaces the entry of the same item. Refused if the
+    /// list was cleared since `clears` was taken: the approval behind `key`
+    /// belongs to what was cleared.
+    pub fn put(&self, key: OfferedKey, clears: u64) -> Result<(), KeyError> {
         if parse_public(&key.public_key).is_err() {
             return Err(KeyError::Backend("not a supported SSH public key".into()));
         }
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
+        if clears != self.clears() {
+            return Err(KeyError::Backend("the list of offered SSH keys was cleared by a logout".into()));
+        }
         let mut keys = self.load()?;
         if let Some(at) = keys.iter().position(|k| k.item_id == key.item_id) {
             keys[at] = key;
@@ -194,11 +217,11 @@ mod tests {
     fn put_replaces_same_item() {
         let (guard, keys) = list();
         let line = public_line();
-        keys.put(entry("a", &line)).unwrap();
-        keys.put(entry("b", &public_line())).unwrap();
+        keys.put(entry("a", &line), 0).unwrap();
+        keys.put(entry("b", &public_line()), 0).unwrap();
         let mut renamed = entry("a", &line);
         renamed.title = "new title".into();
-        keys.put(renamed.clone()).unwrap();
+        keys.put(renamed.clone(), 0).unwrap();
         let stored = OfferedKeys::new(guard.clone()).load().unwrap();
         assert_eq!(stored.len(), 2);
         assert!(stored[0] == renamed);
@@ -209,8 +232,8 @@ mod tests {
     #[test]
     fn remove_drops_only_that_item() {
         let (_, keys) = list();
-        keys.put(entry("a", &public_line())).unwrap();
-        keys.put(entry("b", &public_line())).unwrap();
+        keys.put(entry("a", &public_line()), 0).unwrap();
+        keys.put(entry("b", &public_line()), 0).unwrap();
         assert!(keys.remove("a").unwrap());
         assert!(!keys.remove("a").unwrap());
         let left = keys.load().unwrap();
@@ -222,7 +245,7 @@ mod tests {
     fn find_by_blob_ignores_comment() {
         let (_, keys) = list();
         let line = public_line();
-        keys.put(entry("a", &line)).unwrap();
+        keys.put(entry("a", &line), 0).unwrap();
         let without_comment = line.rsplit_once(' ').unwrap().0;
         let asked = parse_public(&format!("{without_comment} another comment")).unwrap();
         assert_eq!(keys.find(&asked.blob).unwrap().unwrap().item_id, "a");
@@ -250,7 +273,7 @@ mod tests {
             assert!(keys.load().is_err(), "{bad}");
             assert!(keys.find(b"blob").is_err(), "{bad}");
             // A change must not replace a list that cannot be read.
-            assert!(keys.put(entry("a", &line)).is_err(), "{bad}");
+            assert!(keys.put(entry("a", &line), 0).is_err(), "{bad}");
             assert!(keys.remove("i").is_err(), "{bad}");
             assert!(guard.data.lock().unwrap().as_deref() == Some(bad.as_bytes()), "{bad}");
         }
@@ -260,13 +283,13 @@ mod tests {
     fn inv11_unreadable_guard_is_an_error() {
         let keys = OfferedKeys::new(Arc::new(Guard { broken: true, ..Guard::default() }));
         assert!(keys.load().is_err());
-        assert!(keys.put(entry("a", &public_line())).is_err());
+        assert!(keys.put(entry("a", &public_line()), 0).is_err());
     }
 
     #[test]
     fn refuses_a_public_key_that_could_not_be_read_back() {
         let (guard, keys) = list();
-        assert!(keys.put(entry("a", "not a key")).is_err());
+        assert!(keys.put(entry("a", "not a key"), 0).is_err());
         assert!(guard.data.lock().unwrap().is_none());
     }
 
@@ -275,12 +298,37 @@ mod tests {
         let (_, keys) = list();
         let line = public_line();
         for n in 0..MAX_OFFERED_KEYS {
-            keys.put(entry(&n.to_string(), &line)).unwrap();
+            keys.put(entry(&n.to_string(), &line), 0).unwrap();
         }
-        assert!(keys.put(entry("one-too-many", &line)).is_err());
+        assert!(keys.put(entry("one-too-many", &line), 0).is_err());
         // Replacing is still possible when the list is full.
-        keys.put(entry("0", &line)).unwrap();
+        keys.put(entry("0", &line), 0).unwrap();
         assert_eq!(keys.load().unwrap().len(), MAX_OFFERED_KEYS);
+    }
+
+    #[test]
+    fn inv11_a_change_from_before_a_clear_is_refused() {
+        let (guard, keys) = list();
+        let before = keys.clears();
+        keys.clear_with(|| *guard.data.lock().unwrap() = None);
+        assert!(keys.put(entry("a", &public_line()), before).is_err());
+        assert!(guard.data.lock().unwrap().is_none());
+        keys.put(entry("a", &public_line()), keys.clears()).unwrap();
+    }
+
+    #[test]
+    fn inv11_clearing_is_not_undone_by_a_change_in_progress() {
+        for _ in 0..20 {
+            let (guard, keys) = list();
+            keys.put(entry("a", &public_line()), 0).unwrap();
+            let line = public_line();
+            std::thread::scope(|s| {
+                // Loading is slow, so the clear falls inside this change.
+                s.spawn(|| drop(keys.put(entry("b", &line), 0)));
+                s.spawn(|| keys.clear_with(|| *guard.data.lock().unwrap() = None));
+            });
+            assert!(guard.data.lock().unwrap().is_none());
+        }
     }
 
     #[test]
@@ -290,7 +338,7 @@ mod tests {
         std::thread::scope(|s| {
             for n in 0..8 {
                 let (keys, line) = (&keys, &line);
-                s.spawn(move || keys.put(entry(&n.to_string(), line)).unwrap());
+                s.spawn(move || keys.put(entry(&n.to_string(), line), 0).unwrap());
             }
         });
         assert_eq!(keys.load().unwrap().len(), 8);

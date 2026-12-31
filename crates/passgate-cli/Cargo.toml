@@ -22,6 +22,7 @@ production = ["dep:passgate-backend-macos"]
 [dependencies]
 passgate-domain.workspace = true
 passgate-proto.workspace = true
+passgate-ssh.workspace = true
 passgate-backend-api.workspace = true
 passgate-backend-fake = { workspace = true, optional = true }
 passgate-backend-macos = { workspace = true, optional = true }

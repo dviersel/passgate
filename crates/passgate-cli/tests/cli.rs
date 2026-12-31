@@ -552,3 +552,129 @@ fn env_import_refuses_existing_backup_before_the_checklist() {
     assert_eq!(std::fs::read_to_string(&f).unwrap(), src);
     assert_eq!(std::fs::read_to_string(backup_of(&f)).unwrap(), "old");
 }
+
+/// Runs `pgate ssh ...` and returns (stdout, stderr).
+fn ssh(e: &Env, args: &[&str], stdin: &str) -> (String, String) {
+    let out = e.pgate().arg("ssh").args(args).write_stdin(stdin).assert().success().get_output().clone();
+    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn ssh_create_prints_only_the_public_key_on_stdout() {
+    let e = Env::start();
+    e.user("approve");
+    let (out, err) = ssh(&e, &["create", "--vault", "Work", "--title", "GitHub (work)"], "");
+    assert!(out.starts_with("ssh-ed25519 ") && out.ends_with(" GitHub (work)\n"), "{out:?}");
+    assert_eq!(out.lines().count(), 1);
+    for line in [
+        "Save the public key as ~/.ssh/github-work-.pub, then add this above any \"Host *\" in ~/.ssh/config:",
+        "Host github.com",
+        "  IdentityAgent \"~/Library/Application Support/Passgate/agent.sock\"",
+        "  IdentityFile ~/.ssh/github-work-.pub",
+        "  IdentitiesOnly yes",
+    ] {
+        assert!(err.lines().any(|l| l == line), "{line:?} not in {err}");
+    }
+}
+
+#[test]
+fn ssh_create_denied_prints_nothing_on_stdout() {
+    let e = Env::start();
+    e.user("cancel");
+    e.pgate()
+        .args(["ssh", "create", "--vault", "Work", "--title", "k"])
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(predicate::str::contains("not approved").and(predicate::str::contains("IdentityFile").not()));
+}
+
+#[test]
+fn ssh_import_reads_stdin_and_never_echoes_it() {
+    let e = Env::start();
+    e.user("approve");
+    let (pem, public) = passgate_testkit::canary::ssh_key();
+    let (out, err) = ssh(&e, &["import", "--vault", "Work", "--title", "k"], pem.expose());
+    assert_eq!(out, format!("{public}\n"));
+    assert_no_canary("stderr of ssh import", &err);
+    // Refused input is not echoed either.
+    let damaged = pem.expose().replace("-----END", "-----");
+    e.pgate()
+        .args(["ssh", "import", "--vault", "Work", "--title", "k2"])
+        .write_stdin(damaged)
+        .assert()
+        .code(8)
+        .stdout("")
+        .stderr("pgate: not a valid OpenSSH key\n");
+}
+
+#[test]
+fn ssh_import_refuses_before_the_daemon_is_asked() {
+    let e = Env::start();
+    e.user("approve");
+    let import = |stdin: String| {
+        let mut c = e.pgate();
+        c.args(["ssh", "import", "--vault", "Work", "--title", "k"]).write_stdin(stdin);
+        c.assert().stdout("")
+    };
+    for label in ["RSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+        import(format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n")).code(8).stderr(
+            predicate::str::contains("not in OpenSSH format").and(predicate::str::contains("ssh-keygen -p -f <file>")),
+        );
+    }
+    // Encrypted, and no terminal to type the passphrase on.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("key");
+    let made = std::process::Command::new("/usr/bin/ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "correct horse", "-f"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    import(std::fs::read_to_string(file).unwrap()).code(2).stderr(predicate::str::contains("passphrase"));
+    import("x".repeat(64 * 1024 + 1)).code(8).stderr(predicate::str::contains("larger than 64 KiB"));
+    assert_eq!(e.prompt_count(), 0);
+}
+
+#[test]
+fn ssh_create_rejects_type_pq() {
+    let e = Env::start();
+    e.user("approve");
+    e.pgate().args(["ssh", "create", "--vault", "Work", "--title", "k", "--type", "pq"]).assert().code(2).stdout("");
+    assert_eq!(e.prompt_count(), 0);
+    ssh(&e, &["create", "--vault", "Work", "--title", "k", "--type", "ed25519"], "");
+}
+
+#[test]
+fn ssh_list_add_remove_and_lock() {
+    let e = Env::start();
+    e.user("approve");
+    let (public, _) = ssh(&e, &["create", "--vault", "Work", "--title", "k", "--comment", "me"], "");
+    let (listed, _) = ssh(&e, &["list"], "");
+    assert!(listed.starts_with("Work/k\tssh-ed25519\tSHA256:") && listed.ends_with("\tlocked\n"), "{listed:?}");
+    let out = e.pgate().args(["ssh", "list", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["public_key"], public.trim_end());
+    assert_eq!((&v[0]["title"], &v[0]["vault"], &v[0]["unlocked_here"]), (&"k".into(), &"Work".into(), &false.into()));
+    let (out, err) = ssh(&e, &["remove", "pass://Work/k"], "");
+    assert!(out.is_empty() && err.contains("No longer offered"), "{out:?} {err:?}");
+    assert_eq!(ssh(&e, &["list"], "").0, "");
+    let (out, err) = ssh(&e, &["add", "pass://Work/k"], "");
+    assert_eq!(out, public);
+    assert!(err.contains("IdentityFile ~/.ssh/k.pub"), "{err}");
+    e.user("cancel");
+    assert_eq!(ssh(&e, &["lock"], "").0, "");
+}
+
+#[test]
+fn policy_show_includes_ssh_unlock() {
+    let e = Env::start();
+    e.pgate()
+        .args(["policy", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ssh-unlock           28800 s\n"));
+    let out = e.pgate().args(["policy", "show", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ssh_unlock_secs"], 28800);
+}
