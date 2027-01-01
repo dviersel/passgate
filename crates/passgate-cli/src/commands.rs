@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Command implementations.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead as _, Read as _, Write as _};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
@@ -305,7 +305,9 @@ async fn resolve(
 }
 
 async fn run_command(socket: &Path, env_file: Option<&Path>, command: &[String]) -> Result<(), Failure> {
-    let mut vars: Vec<(String, String)> = std::env::vars().collect();
+    // One value per name: the env file wins over the inherited environment, and
+    // a reference it overrides is never asked for.
+    let mut vars: BTreeMap<String, String> = std::env::vars().collect();
     if let Some(f) = env_file {
         let text =
             std::fs::read_to_string(f).map_err(|e| Failure::error(format!("cannot read {}: {e}", f.display())))?;
@@ -324,7 +326,7 @@ async fn run_command(socket: &Path, env_file: Option<&Path>, command: &[String])
     let mut cmd = std::process::Command::new(program);
     cmd.args(&command[1..])
         .env_clear()
-        .envs(vars.iter().filter(|(_, v)| !v.starts_with(passgate_domain::naming::REF_SCHEME)).cloned());
+        .envs(vars.iter().filter(|(_, v)| !v.starts_with(passgate_domain::naming::REF_SCHEME)));
     if !refs.is_empty() {
         let name = Path::new(program).file_name().map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned());
         let values = resolve(socket, refs, ResolvePurpose::Run { command: name }).await?;
