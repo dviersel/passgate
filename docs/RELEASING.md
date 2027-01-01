@@ -73,7 +73,7 @@ Then follow `docs/MANUAL_TESTS.md`.
 ## Known release risks
 
 - **Upstream licence.** `muon`, `muon-rest` and `proton-os-interface` are Proton's HTTP/API client crates, pulled in by `pass`. They declare no licence. `pass` and the `proton-pass-*` crates are GPL-3.0, and Proton's crypto crates are MIT. Binary releases are published with this as an accepted risk until Proton clarifies the licence. When it does, update `deny.toml` (`[[licenses.clarify]]`).
-- **Accepted advisories** in Proton's crypto stack: RUSTSEC-2023-0071 (rsa Marvin), RUSTSEC-2025-0144, RUSTSEC-2026-0387 and RUSTSEC-2026-0620. `deny.toml` gives the reasons. Check them again on every upstream bump.
+- **Accepted advisories** in Proton's crypto stack: RUSTSEC-2023-0071 (rsa Marvin), RUSTSEC-2025-0144 and RUSTSEC-2026-0387. `deny.toml` gives the reasons. Check them again on every upstream bump.
 
 ## End-to-end tests against Proton
 
