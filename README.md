@@ -123,7 +123,7 @@ pgate ssh remove "pass://Work/passgate-github"                                  
 
 `create`, `add` and `import` print the public key and tell you how to set up `ssh` and `git`. Add the public key to the server or to GitHub. `>` overwrites a file, even when the command then fails, so use a new file name.
 
-Deleting an offered key with `pgate item delete` also stops offering it, and `pgate logout` clears the whole list.
+Deleting an offered key with `pgate item delete` also stops offering it, and `pgate logout` clears the whole list. A key is listed once: if you import or add it again from another item, the newest item replaces the old one.
 
 #### Move one host at a time
 

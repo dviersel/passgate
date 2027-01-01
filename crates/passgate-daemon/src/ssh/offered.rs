@@ -104,26 +104,30 @@ impl OfferedKeys {
     }
 
     /// Adds `key`, or replaces the entry of the same item and returns the old
-    /// one. Refused if the
+    /// one. An entry of another item with the same public key goes too: a
+    /// signature is asked for by public key, so a second entry could never be
+    /// used, or would hide this one behind an item that is gone. Refused if the
     /// list was cleared since `clears` was taken: the approval behind `key`
     /// belongs to what was cleared.
     pub fn put(&self, key: OfferedKey, clears: u64) -> Result<Option<OfferedKey>, KeyError> {
-        if parse_public(&key.public_key).is_err() {
+        let Ok(public) = parse_public(&key.public_key) else {
             return Err(KeyError::Backend("not a supported SSH public key".into()));
-        }
+        };
         let _changing = self.changing.lock().unwrap_or_else(PoisonError::into_inner);
         if clears != self.clears() {
             return Err(KeyError::Backend("the list of offered SSH keys was cleared by a logout".into()));
         }
         let mut keys = self.load()?;
-        let mut old = None;
-        if let Some(at) = keys.iter().position(|k| k.item_id == key.item_id) {
-            old = Some(std::mem::replace(&mut keys[at], key));
-        } else if keys.len() < MAX_OFFERED_KEYS {
-            keys.push(key);
-        } else {
+        let old = keys.iter().find(|k| k.item_id == key.item_id).cloned();
+        let replaced = |k: &OfferedKey| {
+            k.item_id == key.item_id || parse_public(&k.public_key).is_ok_and(|p| p.blob == public.blob)
+        };
+        let at = keys.iter().position(replaced).unwrap_or(keys.len());
+        keys.retain(|k| !replaced(k));
+        if keys.len() >= MAX_OFFERED_KEYS {
             return Err(KeyError::Backend(format!("no more than {MAX_OFFERED_KEYS} SSH keys can be offered")));
         }
+        keys.insert(at, key);
         self.save(keys)?;
         Ok(old)
     }
@@ -254,6 +258,34 @@ mod tests {
         assert!(json.starts_with(r#"{"v":1,"keys":[{"#), "{json}");
     }
 
+    /// A key that is imported again after its item was deleted in Proton must
+    /// not stay behind the entry of the deleted item.
+    #[test]
+    fn put_lists_a_key_once_and_the_newest_item_wins() {
+        let (guard, keys) = list();
+        let (line, other) = (public_line(), public_line());
+        let commented = format!("{} elsewhere", line.rsplit_once(' ').unwrap().0);
+        keys.put(entry("deleted", &line), 0).unwrap();
+        keys.put(entry("other", &other), 0).unwrap();
+        // No entry of this item was there, so there is none to report.
+        assert!(keys.put(entry("again", &commented), 0).unwrap().is_none());
+        let items = |keys: &OfferedKeys| keys.load().unwrap().into_iter().map(|k| k.item_id).collect::<Vec<_>>();
+        assert_eq!(items(&keys), ["again", "other"]);
+        let asked = parse_public(&line).unwrap();
+        assert_eq!(keys.find(&asked.blob).unwrap().unwrap().item_id, "again");
+
+        // A list from before this rule is put right by adding the live item.
+        let both = vec![entry("deleted", &line), entry("other", &other), entry("again", &line)];
+        guard.set_offered_ssh_keys(&serde_json::to_vec(&Stored { v: VERSION, keys: both }).unwrap()).unwrap();
+        assert!(keys.put(entry("again", &line), 0).unwrap().unwrap() == entry("again", &line));
+        assert_eq!(items(&keys), ["again", "other"]);
+
+        // An item that now holds another item's key: both old entries go, and
+        // the item's own old key is reported.
+        assert!(keys.put(entry("other", &line), 0).unwrap().unwrap() == entry("other", &other));
+        assert_eq!(items(&keys), ["other"]);
+    }
+
     #[test]
     fn remove_drops_only_that_item() {
         let (_, keys) = list();
@@ -338,13 +370,15 @@ mod tests {
     #[test]
     fn refuses_more_than_64_keys() {
         let (_, keys) = list();
-        let line = public_line();
-        for n in 0..MAX_OFFERED_KEYS {
-            keys.put(entry(&n.to_string(), &line), 0).unwrap();
+        let first = public_line();
+        keys.put(entry("0", &first), 0).unwrap();
+        for n in 1..MAX_OFFERED_KEYS {
+            keys.put(entry(&n.to_string(), &public_line()), 0).unwrap();
         }
-        assert!(keys.put(entry("one-too-many", &line), 0).is_err());
+        assert!(keys.put(entry("one-too-many", &public_line()), 0).is_err());
         // Replacing is still possible when the list is full.
-        keys.put(entry("0", &line), 0).unwrap();
+        keys.put(entry("0", &first), 0).unwrap();
+        keys.put(entry("imported again", &first), 0).unwrap();
         assert_eq!(keys.load().unwrap().len(), MAX_OFFERED_KEYS);
     }
 
@@ -376,11 +410,10 @@ mod tests {
     #[test]
     fn simultaneous_changes_are_not_lost() {
         let (_, keys) = list();
-        let line = public_line();
         std::thread::scope(|s| {
             for n in 0..8 {
-                let (keys, line) = (&keys, &line);
-                s.spawn(move || keys.put(entry(&n.to_string(), line), 0).unwrap());
+                let keys = &keys;
+                s.spawn(move || keys.put(entry(&n.to_string(), &public_line()), 0).unwrap());
             }
         });
         assert_eq!(keys.load().unwrap().len(), 8);

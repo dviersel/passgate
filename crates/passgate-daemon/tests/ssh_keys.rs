@@ -146,7 +146,8 @@ async fn inv4_create_import_add_remove_always_prompt() {
         assert!(as_expected, "request {n}: {response:?}");
         assert_eq!(h.prompts(), n + 1);
     }
-    assert_eq!(offered(&h), ["two", "three", "four"]);
+    // "three" and "four" are the same key, so only the newest is listed.
+    assert_eq!(offered(&h), ["two", "four"]);
     h.user(UserAction::Cancel);
     assert!(is_denied(&h.call(add("pass://Work/one")).await));
 }
@@ -272,6 +273,17 @@ async fn duplicate_title_is_refused_and_not_offered() {
         assert!(refusal(&response).contains("already exists"), "{response:?}");
     }
     assert!(offered(&h).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_key_imported_again_is_offered_once() {
+    let h = Harness::start().await;
+    let pem = ssh_key().0;
+    for title in ["first", "second"] {
+        let response = approved(&h, import(title, pem.expose(), None, None)).await;
+        assert!(matches!(response, Response::SshKey(_)), "{response:?}");
+    }
+    assert_eq!(offered(&h), ["second"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
