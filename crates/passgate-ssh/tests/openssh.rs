@@ -140,10 +140,13 @@ fn refuses_rsa_and_post_quantum_by_name() {
                 eprintln!("skipped: this ssh-keygen cannot make {expected}");
                 continue;
             };
-            // Refused by name, whether or not it is encrypted.
-            assert_eq!(SigningKey::from_openssh(&pem, None).err(), Some(KeyError::Unsupported(expected.into())));
             let public = fs::read_to_string(dir.path().join(format!("{file}.pub"))).unwrap();
-            assert_eq!(parse_public(&public).err(), Some(KeyError::Unsupported(expected.into())));
+            // Some OpenSSH versions add their domain to the post-quantum name.
+            let named = public.split_whitespace().next().unwrap();
+            assert_eq!(named.strip_suffix("@openssh.com").unwrap_or(named), expected);
+            // Refused by name, whether or not it is encrypted.
+            assert_eq!(SigningKey::from_openssh(&pem, None).err(), Some(KeyError::Unsupported(named.into())));
+            assert_eq!(parse_public(&public).err(), Some(KeyError::Unsupported(named.into())));
         }
     }
 }

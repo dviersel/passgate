@@ -44,7 +44,11 @@ pub enum KeyError {
 }
 
 fn post_quantum_note(name: &str) -> &'static str {
-    if name == "ssh-mldsa44-ed25519" { "; post-quantum keys are not supported yet" } else { "" }
+    if name.strip_suffix("@openssh.com").unwrap_or(name) == "ssh-mldsa44-ed25519" {
+        "; post-quantum keys are not supported yet"
+    } else {
+        ""
+    }
 }
 
 /// The public half of a key. Every text field is free of line breaks.
@@ -345,8 +349,11 @@ mod tests {
 
     #[test]
     fn post_quantum_keys_are_refused_as_not_supported_yet() {
-        let pq = KeyError::Unsupported("ssh-mldsa44-ed25519".into()).to_string();
-        assert!(pq.ends_with("post-quantum keys are not supported yet"), "{pq}");
+        // OpenSSH versions differ in the suffix.
+        for name in ["ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com"] {
+            let pq = KeyError::Unsupported(name.into()).to_string();
+            assert!(pq.ends_with("post-quantum keys are not supported yet"), "{pq}");
+        }
         let rsa = KeyError::Unsupported("ssh-rsa".into()).to_string();
         assert_eq!(rsa, "unsupported SSH key: ssh-rsa (use Ed25519 or ECDSA)");
     }
