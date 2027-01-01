@@ -57,9 +57,15 @@ pub enum VaultError {
     /// No session.
     #[error("not logged in; run `pgate login`")]
     NotLoggedIn,
-    /// Vault, item or field not found.
+    /// Vault, item or field not found. Not proof that it is gone: the Proton
+    /// library leaves out what it cannot open, for example when fetching a
+    /// key fails halfway.
     #[error("not found: {0}")]
     NotFound(String),
+    /// The item with this id is in the trash. Certain, unlike
+    /// [`VaultError::NotFound`].
+    #[error("not found: {0} is in the trash")]
+    Trashed(String),
     /// More than one item matches a title.
     #[error("ambiguous: {0}")]
     Ambiguous(String),
@@ -95,10 +101,26 @@ pub trait VaultPort: Send + Sync {
     async fn list_vaults(&self) -> Result<Vec<VaultInfo>, VaultError>;
     /// Lists items of one vault or all vaults.
     async fn list_items(&self, vault: Option<&str>) -> Result<Vec<ItemSummary>, VaultError>;
-    /// Reads an item (the reference's field is ignored).
+    /// Reads an item (the reference's field is ignored). The reference may
+    /// name the vault and item by id; the result carries the current vault
+    /// name and title. A trashed item is [`VaultError::Trashed`] when named by
+    /// id, and not found by title.
     async fn read_item(&self, reference: &ItemRef) -> Result<Item, VaultError>;
     /// Creates an item; returns its id.
     async fn create(&self, item: NewItemSpec) -> Result<String, VaultError>;
+    /// Creates an SSH key item without a passphrase; returns its id. Like
+    /// [`VaultPort::create`], it refuses the title of an existing active
+    /// item in the vault. The private key is never put in an error (INV-9).
+    /// `details` are names and values the vault's own app shows as plain text
+    /// next to the key. They are for people only: nothing reads them back.
+    async fn create_ssh_key(
+        &self,
+        vault: &str,
+        title: &str,
+        private_key: SecretValue,
+        public_key: &str,
+        details: &[(&str, &str)],
+    ) -> Result<String, VaultError>;
     /// Changes fields of an item.
     async fn edit(&self, reference: &ItemRef, changes: Vec<FieldChange>) -> Result<(), VaultError>;
     /// Deletes (trashes) an item.

@@ -18,6 +18,7 @@ pub mod ratelimit;
 pub mod refs;
 pub mod sanitize;
 pub mod sound;
+pub mod ssh;
 pub mod time;
 
 #[cfg(test)]
@@ -35,4 +36,5 @@ pub use prompt::{ApprovalPrompt, prompt_for};
 pub use ratelimit::CancellationLimiter;
 pub use refs::{ItemRef, RefError};
 pub use sound::{SystemSound, UnknownSound};
+pub use ssh::{KeyFingerprint, SshUnlockSet, SshUse, Tab, program_behind};
 pub use time::Timestamp;

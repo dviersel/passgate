@@ -12,6 +12,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 passgate-proto = { path = "../crates/passgate-proto" }
 passgate-domain = { path = "../crates/passgate-domain" }
+passgate-ssh = { path = "../crates/passgate-ssh" }
 
 # Keep the fuzz crate out of the main workspace.
 [workspace]
@@ -27,6 +28,13 @@ bench = false
 [[bin]]
 name = "parse_ref"
 path = "fuzz_targets/parse_ref.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssh_agent"
+path = "fuzz_targets/ssh_agent.rs"
 test = false
 doc = false
 bench = false

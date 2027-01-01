@@ -3,7 +3,7 @@
 
 use std::os::fd::BorrowedFd;
 
-use passgate_domain::ProcessIdentity;
+use passgate_domain::{ProcessIdentity, Tab};
 use thiserror::Error;
 
 /// What the daemon knows about a connected socket peer before identifying
@@ -32,7 +32,24 @@ pub enum IdentifyError {
     Other(String),
 }
 
-/// Establishes the identity of the process that called `pgate`.
+/// Who connected to the SSH agent socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientIdentity {
+    /// The connected process itself.
+    pub process: ProcessIdentity,
+    /// The tab it belongs to, which an unlock is bound to (INV-4). `None`
+    /// means that every signature needs a fresh Touch ID.
+    pub tab: Option<Tab>,
+    /// The program behind the request, for the prompt (INV-6): the result of
+    /// [`passgate_domain::program_behind`] over the client and its full
+    /// ancestor chain, without pid 1. It is computed before
+    /// `process.ancestors` is shortened, so it may name a program that was
+    /// left out there. `None` if there are only shells and ssh or git tools.
+    pub program: Option<String>,
+}
+
+/// Establishes the identity of the process that called `pgate` or that
+/// connected to the SSH agent socket.
 ///
 /// Implementations must use kernel-provided information only (audit token,
 /// `SO_PEERCRED`, pidfd, proc info), never data sent by the client, and must
@@ -40,6 +57,11 @@ pub enum IdentifyError {
 pub trait PeerIdentifier: Send + Sync {
     /// Identifies the requester (the parent of the connected client).
     fn identify(&self, peer: &PeerInfo<'_>) -> Result<ProcessIdentity, IdentifyError>;
+
+    /// Identifies the connected client itself, not its parent, and its tab:
+    /// an ssh program talks to the agent socket directly. Any part of the
+    /// answer that changes while it is collected is an error (INV-11).
+    fn identify_client(&self, peer: &PeerInfo<'_>) -> Result<ClientIdentity, IdentifyError>;
 }
 
 /// Why `pgate` refuses to talk to the socket peer (INV-8).

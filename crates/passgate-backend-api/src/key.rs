@@ -88,7 +88,7 @@ pub trait KeyGuard: Send + Sync {
 
     /// Creates the hardware key and a fresh local key, stores the local key
     /// wrapped, and returns it. Replaces any previous enrolment, and clears
-    /// the policy generation.
+    /// the policy generation and the offered SSH keys.
     fn enroll(&self) -> Result<LocalKey, KeyError>;
 
     /// Unwraps the local key. Must require a fresh biometric confirmation
@@ -98,7 +98,8 @@ pub trait KeyGuard: Send + Sync {
     /// must return [`KeyError::Timeout`], never the key (INV-11).
     fn unlock(&self, prompt: &ApprovalPrompt, cancel: &PromptCancel) -> Result<LocalKey, KeyError>;
 
-    /// Deletes the hardware key, the wrapped key and the policy generation.
+    /// Deletes the hardware key, the wrapped key, the policy generation and
+    /// the offered SSH keys.
     fn destroy(&self) -> Result<(), KeyError>;
 
     /// The generation of the policy file last written by the daemon, or
@@ -113,6 +114,19 @@ pub trait KeyGuard: Send + Sync {
     /// Stores the policy generation (see [`KeyGuard::policy_generation`]).
     /// Must not show a prompt.
     fn set_policy_generation(&self, generation: u64) -> Result<(), KeyError>;
+
+    /// The list of offered SSH keys last stored by the daemon, as opaque
+    /// bytes, or `None` if none was stored since enrolment.
+    ///
+    /// The daemon names keys in prompts from this list while it is locked,
+    /// so it must live where only the genuine daemon can read and write it
+    /// (INV-3): another process could otherwise make a prompt name a harmless
+    /// key while an important one is used (INV-6). Must not show a prompt.
+    fn offered_ssh_keys(&self) -> Result<Option<Vec<u8>>, KeyError>;
+
+    /// Stores the list of offered SSH keys, replacing the previous one (see
+    /// [`KeyGuard::offered_ssh_keys`]). Must not show a prompt.
+    fn set_offered_ssh_keys(&self, data: &[u8]) -> Result<(), KeyError>;
 }
 
 /// The local key while it is in memory, shared between the daemon (which

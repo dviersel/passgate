@@ -39,4 +39,5 @@ async fn proton_vault_satisfies_the_contract() {
     let vault = ProtonVault::new(dir, cell.clone());
     passgate_testkit::contract::locked_vault_refuses_data_access(&vault, &cell, &item).await;
     passgate_testkit::contract::unlocked_vault_reads(&vault, &cell, key_from_bytes(&key_bytes), &item).await;
+    passgate_testkit::contract::ssh_key_round_trip(&vault, &cell, key_from_bytes(&key_bytes), item.vault()).await;
 }

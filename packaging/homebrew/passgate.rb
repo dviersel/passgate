@@ -25,7 +25,8 @@ cask "passgate" do
   # that is not root-owned all the way up, copies pgate into a private
   # root-owned temp file, and checks its Developer ID signature there before
   # making it executable and moving it into place (the staged copy is
-  # user-writable). Runs as root: asks for your password.
+  # user-writable). pgate-ssh-sign, for git commit signing, is a root-owned
+  # link to it. Runs as root: asks for your password.
   postflight_steps do
     run "/bin/sh",
         args: ["-c", <<~'SH', "passgate-install", "{{staged_path}}/pgate"],
@@ -40,6 +41,14 @@ cask "passgate" do
             fi
             d=$(/usr/bin/dirname "$d")
           done
+          # Never overwrite what is not our link.
+          link="$dir/pgate-ssh-sign"
+          if [ -e "$link" ] || [ -L "$link" ]; then
+            if [ ! -L "$link" ] || [ "$(/usr/bin/readlink "$link")" != pgate ]; then
+              echo "passgate: $link exists and is not Passgate's link to pgate; move it away and reinstall" >&2
+              exit 1
+            fi
+          fi
           if [ -L "$1" ] || [ ! -f "$1" ]; then
             echo "passgate: $1 is not a regular file; refusing to install it" >&2
             exit 1
@@ -57,6 +66,9 @@ cask "passgate" do
           /usr/sbin/chown root:wheel "$tmp"
           /bin/chmod 0755 "$tmp"
           /bin/mv -f "$tmp" "$dir/pgate"
+          if [ ! -L "$link" ]; then
+            /bin/ln -s pgate "$link"
+          fi
         SH
         sudo: true
     # The background agent is registered by the app itself (SMAppService),
@@ -81,6 +93,12 @@ cask "passgate" do
                        "{{appdir}}/Passgate.app/Contents/MacOS/pgated", "--unregister"],
         sudo:         true,
         must_succeed: false
+    # Only our own link: anything else at that path is left alone.
+    run "/bin/sh",
+        args: ["-c",
+               'if [ -L "$1" ] && [ "$(/usr/bin/readlink "$1")" = pgate ]; then /bin/rm -f "$1"; fi',
+               "passgate-unlink", "/usr/local/bin/pgate-ssh-sign"],
+        sudo: true
   end
 
   uninstall delete: "/usr/local/bin/pgate"

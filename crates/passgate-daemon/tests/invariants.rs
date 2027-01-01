@@ -563,3 +563,30 @@ async fn create_with_fields_the_kind_cannot_hold_is_refused_before_prompt() {
     }
     assert_eq!(h.prompts(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn create_of_an_ssh_key_item_is_refused_before_prompt() {
+    let h = Harness::start().await;
+    h.user(UserAction::Approve);
+    let r = h.call(Request::Create(NewItem { kind: ItemKind::SshKey, ..custom_item(&[]) })).await;
+    assert!(
+        matches!(&r, Response::Error { code: ErrorCode::BadRequest, message } if message.contains("pgate ssh create")),
+        "{r:?}"
+    );
+    assert_eq!(h.prompts(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn inv10_ssh_unlock_change_is_bounded_and_needs_approval() {
+    let h = Harness::start().await;
+    let r = h.call(Request::PolicySet(PolicyChange::SshUnlock(86_401))).await;
+    assert!(matches!(r, Response::Error { code: ErrorCode::BadRequest, .. }), "{r:?}");
+    assert_eq!(h.prompts(), 0);
+    h.user(UserAction::Cancel);
+    assert!(is_denied(&h.call(Request::PolicySet(PolicyChange::SshUnlock(0))).await));
+    h.user(UserAction::Approve);
+    let r = h.call(Request::PolicySet(PolicyChange::SshUnlock(0))).await;
+    assert!(matches!(&r, Response::Policy(p) if p.ssh_unlock_secs == 0), "{r:?}");
+    let shown = h.call(Request::PolicyShow).await;
+    assert!(matches!(&shown, Response::Policy(p) if p.ssh_unlock_secs == 0), "{shown:?}");
+}

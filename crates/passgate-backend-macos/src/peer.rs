@@ -4,14 +4,16 @@
 use std::io;
 use std::path::PathBuf;
 
-use passgate_backend_api::{IdentifyError, PeerIdentifier, PeerInfo};
+use passgate_backend_api::{ClientIdentity, IdentifyError, PeerIdentifier, PeerInfo};
 use passgate_domain::identity::{MAX_ANCESTOR_WALK, keep_chain_ends};
-use passgate_domain::{ProcessIdentity, ProcessSummary};
+use passgate_domain::{ProcessIdentity, ProcessSummary, program_behind};
 
 use crate::codesign::code_signature_for_pid;
 use crate::ffi::{self, UniqIdentifierInfo};
+use crate::tab;
 
-/// Identifies the process that called `pgate` (the requester) using only
+/// Identifies the process that called `pgate` (the requester), or a client
+/// of the SSH agent socket with its tab, using only
 /// kernel-provided data: the client's audit token (`LOCAL_PEERTOKEN`),
 /// `proc_pidinfo` and the code-signing subsystem. Nothing the client sends
 /// is used. pid reuse is detected through pidversion and the 64-bit unique
@@ -26,16 +28,16 @@ impl MacPeerIdentifier {
     }
 }
 
-fn gone(_: io::Error) -> IdentifyError {
+pub(crate) fn gone(_: io::Error) -> IdentifyError {
     IdentifyError::ProcessGone
 }
 
-fn pid_u32(pid: i32) -> Result<u32, IdentifyError> {
+pub(crate) fn pid_u32(pid: i32) -> Result<u32, IdentifyError> {
     u32::try_from(pid).map_err(|_| IdentifyError::Other("negative pid".into()))
 }
 
 /// Display name of `pid`: executable file name, or the kernel's short name.
-fn display_name(pid: i32, comm: String) -> String {
+pub(crate) fn display_name(pid: i32, comm: String) -> String {
     ffi::pid_path(pid)
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -76,33 +78,38 @@ fn verified_parent(client_pid: i32, client: &UniqIdentifierInfo) -> Result<(i32,
     Ok((parent_pid, parent))
 }
 
+/// The connected process, from the audit token the kernel recorded for the
+/// socket: its pid and identifiers, once it is known to be alive, to be the
+/// process the token names, and to belong to this user.
+fn connected_process(peer: &PeerInfo<'_>) -> Result<(i32, UniqIdentifierInfo), IdentifyError> {
+    let me = ffi::current_uid();
+    if peer.uid != me {
+        return Err(IdentifyError::WrongUser);
+    }
+    let token = ffi::peer_audit_token(peer.fd)
+        .map_err(|e| IdentifyError::Other(format!("cannot read the peer audit token: {e}")))?;
+    if token.euid() != me {
+        return Err(IdentifyError::WrongUser);
+    }
+    let client_pid = token.pid();
+    if peer.pid.is_some_and(|p| p != client_pid) {
+        return Err(IdentifyError::Other("peer pid does not match its audit token".into()));
+    }
+
+    // The client is alive and is the process the token names.
+    let client = ffi::uniq_info(client_pid).map_err(gone)?;
+    if client.id_version != token.pid_version() {
+        return Err(IdentifyError::ProcessGone);
+    }
+    Ok((client_pid, client))
+}
+
 impl PeerIdentifier for MacPeerIdentifier {
     fn identify(&self, peer: &PeerInfo<'_>) -> Result<ProcessIdentity, IdentifyError> {
-        let me = ffi::current_uid();
-        if peer.uid != me {
-            return Err(IdentifyError::WrongUser);
-        }
-        let token = ffi::peer_audit_token(peer.fd)
-            .map_err(|e| IdentifyError::Other(format!("cannot read the peer audit token: {e}")))?;
-        if token.euid() != me {
-            return Err(IdentifyError::WrongUser);
-        }
-        let client_pid = token.pid();
-        if peer.pid.is_some_and(|p| p != client_pid) {
-            return Err(IdentifyError::Other("peer pid does not match its audit token".into()));
-        }
-
-        // The client is alive and is the process the token names.
-        let client = ffi::uniq_info(client_pid).map_err(gone)?;
-        if client.id_version != token.pid_version() {
-            return Err(IdentifyError::ProcessGone);
-        }
-
+        let (client_pid, client) = connected_process(peer)?;
         let (parent_pid, parent) = verified_parent(client_pid, &client)?;
-        let pid_version = u64::try_from(parent.id_version)
-            .ok()
-            .filter(|v| *v != 0)
-            .ok_or_else(|| IdentifyError::Other("no pidversion for requester".into()))?;
+        let pid_version =
+            parent.pid_version().ok_or_else(|| IdentifyError::Other("no pidversion for requester".into()))?;
         let executable: PathBuf = ffi::pid_path(parent_pid).map_err(gone)?;
         if !executable.is_absolute() {
             return Err(IdentifyError::Other("requester executable path is not absolute".into()));
@@ -124,5 +131,43 @@ impl PeerIdentifier for MacPeerIdentifier {
         }
 
         Ok(ProcessIdentity { pid: pid_u32(parent_pid)?, pid_version, executable, code_signature, ancestors })
+    }
+
+    fn identify_client(&self, peer: &PeerInfo<'_>) -> Result<ClientIdentity, IdentifyError> {
+        let (client_pid, ids) = connected_process(peer)?;
+        let chain = tab::chain_from(client_pid)?;
+        let Some((client, parents)) = chain.split_first() else {
+            return Err(IdentifyError::Other("launchd cannot be a client".into()));
+        };
+        if client.ids.id_version != ids.id_version {
+            return Err(IdentifyError::ProcessGone);
+        }
+        let executable = ffi::pid_path(client_pid).map_err(gone)?;
+        if !executable.is_absolute() {
+            return Err(IdentifyError::Other("client executable path is not absolute".into()));
+        }
+        let code_signature = code_signature_for_pid(client_pid).map_err(|_| IdentifyError::ProcessGone)?;
+        let tab = tab::tab_of(&chain)?;
+        let program = program_behind(chain.iter().map(|link| link.name.as_str())).map(str::to_owned);
+        let mut ancestors = parents
+            .iter()
+            .map(|link| Ok(ProcessSummary { pid: pid_u32(link.pid)?, name: link.name.clone() }))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (_, launchd) = ffi::short_info(1).map_err(gone)?;
+        ancestors.push(ProcessSummary { pid: 1, name: display_name(1, launchd) });
+        // All of the above was looked up by pid.
+        tab::recheck(&chain)?;
+
+        Ok(ClientIdentity {
+            process: ProcessIdentity {
+                pid: pid_u32(client_pid)?,
+                pid_version: client.pid_version()?,
+                executable,
+                code_signature,
+                ancestors: keep_chain_ends(ancestors),
+            },
+            tab,
+            program,
+        })
     }
 }

@@ -91,6 +91,8 @@ fn short_name(r: &Response) -> &'static str {
         Response::Resolved(_) => "Resolved",
         Response::Audit(_) => "Audit",
         Response::Created { .. } => "Created",
+        Response::SshKey(_) => "SshKey",
+        Response::SshKeys(_) => "SshKeys",
         Response::Error { .. } => "Error",
     }
 }

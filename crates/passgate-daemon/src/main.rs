@@ -71,7 +71,7 @@ fn agent_command(_args: &Args) -> anyhow::Result<bool> {
 #[cfg(feature = "insecure-dev")]
 fn components(args: &Args, state_dir: &std::path::Path) -> anyhow::Result<Components> {
     use passgate_backend_api::KeyCell;
-    use passgate_backend_fake::{FakeBackend, FakePeerIdentifier};
+    use passgate_backend_fake::{FakeBackend, FakePeerIdentifier, FakeSession};
 
     eprintln!("WARNING: pgated built with `insecure-dev`: the FAKE backend protects NOTHING.");
     eprintln!("WARNING: never use this build with real secrets.");
@@ -98,6 +98,7 @@ fn components(args: &Args, state_dir: &std::path::Path) -> anyhow::Result<Compon
         key_cell,
         clock: Arc::new(SystemClock::default()),
         sound: Arc::new(passgate_daemon::NoSound),
+        session: Arc::new(FakeSession::default()),
     })
 }
 
@@ -112,7 +113,7 @@ const TEAM_ID: &str = env!("PASSGATE_TEAM_ID", "build with PASSGATE_TEAM_ID=<tea
 #[cfg(all(not(feature = "insecure-dev"), feature = "production", target_os = "macos"))]
 fn components(_args: &Args, state_dir: &std::path::Path) -> anyhow::Result<Components> {
     use passgate_backend_api::KeyCell;
-    use passgate_backend_macos::{MacBackend, MacConfig, MacPeerIdentifier, verify_own_signature};
+    use passgate_backend_macos::{MacBackend, MacConfig, MacPeerIdentifier, MacSessionMonitor, verify_own_signature};
 
     // INV-3: refuse to run unless this binary is the genuine signed daemon.
     verify_own_signature(TEAM_ID).map_err(|e| anyhow::anyhow!("pgated is not correctly signed: {e}"))?;
@@ -127,6 +128,7 @@ fn components(_args: &Args, state_dir: &std::path::Path) -> anyhow::Result<Compo
         key_cell,
         clock: Arc::new(SystemClock::default()),
         sound: Arc::new(passgate_daemon::AfplayPlayer),
+        session: Arc::new(MacSessionMonitor),
     })
 }
 
@@ -163,10 +165,17 @@ async fn main() -> anyhow::Result<()> {
     let c = components(&args, &state_dir)?;
     let daemon = Arc::new(Daemon::new(c, &state_dir, cfg!(feature = "insecure-dev"))?);
     let listener = bind(&socket).await?;
+    let agent_socket = state_dir.join(naming::AGENT_SOCKET_FILE_NAME);
+    let agent_listener = bind(&agent_socket).await?;
     if cfg!(feature = "insecure-dev") {
         warn!("INSECURE development daemon listening on {}", socket.display());
     } else {
         info!("listening on {}", socket.display());
     }
-    daemon.serve(listener).await
+    info!("SSH agent listening on {}", agent_socket.display());
+    // launchd starts the daemon again if either socket stops being served.
+    tokio::select! {
+        ended = Arc::clone(&daemon).serve(listener) => ended,
+        ended = daemon.serve_agent(agent_listener) => ended,
+    }
 }

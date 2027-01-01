@@ -10,6 +10,8 @@ mod commands;
 mod envfile;
 mod envimport;
 mod exit;
+mod ssh;
+mod sshsign;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -77,6 +79,9 @@ enum Command {
     /// Env file commands.
     #[command(subcommand)]
     Env(EnvCmd),
+    /// SSH key commands: keys offered to ssh and git through Passgate's agent.
+    #[command(subcommand)]
+    Ssh(SshCmd),
     /// Policy commands.
     #[command(subcommand)]
     Policy(PolicyCmd),
@@ -176,11 +181,59 @@ enum EnvCmd {
 }
 
 #[derive(Subcommand)]
+enum SshCmd {
+    /// Generate a key in the daemon, store it as a new item and offer it.
+    /// Prints the public key.
+    Create {
+        /// Vault.
+        #[arg(long)]
+        vault: String,
+        /// Item title.
+        #[arg(long)]
+        title: String,
+        /// Key type.
+        #[arg(long = "type", value_enum, default_value = "ed25519")]
+        kind: ssh::KeyTypeArg,
+        /// Public key comment (default: the title).
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Store the OpenSSH private key on stdin as a new item and offer it.
+    /// Prints the public key.
+    Import {
+        /// Vault.
+        #[arg(long)]
+        vault: String,
+        /// Item title.
+        #[arg(long)]
+        title: String,
+        /// Public key comment (default: the key's own).
+        #[arg(long)]
+        comment: Option<String>,
+    },
+    /// Offer the key of an existing SSH key item. Prints the public key.
+    Add {
+        /// pass://<vault>/<item>
+        reference: String,
+    },
+    /// Stop offering a key; the item stays in Proton Pass.
+    Remove {
+        /// pass://<vault>/<item>
+        reference: String,
+    },
+    /// List the offered keys (needs approval).
+    List,
+    /// Drop all SSH unlocks.
+    Lock,
+}
+
+#[derive(Subcommand)]
 enum PolicyCmd {
     /// Show the policy.
     Show,
     /// Change a setting: grant-ttl <0..300>, allow-run <true|false>, allow-writes <true|false>,
-    /// prompt-sound <Name|off>, prompt-sound-repeat <0|5..55>.
+    /// prompt-sound <Name|off>, prompt-sound-repeat <0|5..55>,
+    /// ssh-unlock <0..86400> (seconds; 0 asks for every signature).
     Set {
         /// Setting name.
         name: String,
@@ -200,6 +253,11 @@ enum AuditCmd {
 }
 
 fn main() -> ExitCode {
+    // Before anything else: as the signing helper, the arguments are
+    // `ssh-keygen`'s and not ours.
+    if std::env::args_os().next().is_some_and(|argv0| sshsign::is_helper(&argv0)) {
+        return sshsign::run();
+    }
     let cli = match Cli::try_parse() {
         Ok(c) => c,
         Err(e) => {

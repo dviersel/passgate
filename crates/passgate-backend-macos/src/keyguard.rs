@@ -21,6 +21,7 @@ use zeroize::Zeroizing;
 use crate::MacBackend;
 use crate::ffi::{self, ERR_SEC_ITEM_NOT_FOUND, ERR_SEC_SUCCESS, cf};
 use crate::fsutil::write_atomic;
+use crate::keychain_item::{OFFERED_SSH_KEYS, POLICY_GENERATION, decode_generation};
 
 /// File name of the wrapped local key inside the state directory.
 pub const WRAPPED_FILE: &str = "local.key.wrapped";
@@ -406,8 +407,10 @@ impl KeyGuard for MacBackend {
 
     fn enroll(&self) -> Result<LocalKey, KeyError> {
         self.delete_key()?;
-        // A fresh key starts without a policy generation (ADR 0013).
-        self.delete_generation()?;
+        // A fresh key starts without a policy generation (ADR 0013) and
+        // without offered SSH keys.
+        self.delete_item(&POLICY_GENERATION)?;
+        self.delete_item(&OFFERED_SSH_KEYS)?;
         let key = self.create_key()?;
         let result = self.wrap_and_store(&key);
         if result.is_err() {
@@ -442,21 +445,30 @@ impl KeyGuard for MacBackend {
     }
 
     fn destroy(&self) -> Result<(), KeyError> {
-        let generation_result = self.delete_generation();
+        let generation_result = self.delete_item(&POLICY_GENERATION);
+        let ssh_keys_result = self.delete_item(&OFFERED_SSH_KEYS);
         let key_result = self.delete_key();
         let file_result = match fs::remove_file(self.wrapped_path()) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(io_error("remove wrapped key", &e)),
         };
-        key_result.and(file_result).and(generation_result)
+        key_result.and(file_result).and(generation_result).and(ssh_keys_result)
     }
 
     fn policy_generation(&self) -> Result<Option<u64>, KeyError> {
-        self.read_generation()
+        self.read_item(&POLICY_GENERATION)?.map(|data| decode_generation(&data)).transpose()
     }
 
     fn set_policy_generation(&self, generation: u64) -> Result<(), KeyError> {
-        self.write_generation(generation)
+        self.write_item(&POLICY_GENERATION, &generation.to_be_bytes())
+    }
+
+    fn offered_ssh_keys(&self) -> Result<Option<Vec<u8>>, KeyError> {
+        self.read_item(&OFFERED_SSH_KEYS)
+    }
+
+    fn set_offered_ssh_keys(&self, data: &[u8]) -> Result<(), KeyError> {
+        self.write_item(&OFFERED_SSH_KEYS, data)
     }
 }

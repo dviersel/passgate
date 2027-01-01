@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/passgate-domain",
     "crates/passgate-proto",
+    "crates/passgate-ssh",
     "crates/passgate-backend-api",
     "crates/passgate-backend-fake",
     "crates/passgate-testkit",
@@ -17,6 +18,7 @@ members = [
 default-members = [
     "crates/passgate-domain",
     "crates/passgate-proto",
+    "crates/passgate-ssh",
     "crates/passgate-backend-api",
     "crates/passgate-backend-fake",
     "crates/passgate-testkit",
@@ -36,6 +38,7 @@ publish = false
 [workspace.dependencies]
 passgate-domain = { path = "crates/passgate-domain" }
 passgate-proto = { path = "crates/passgate-proto" }
+passgate-ssh = { path = "crates/passgate-ssh" }
 passgate-backend-api = { path = "crates/passgate-backend-api" }
 passgate-backend-fake = { path = "crates/passgate-backend-fake" }
 passgate-testkit = { path = "crates/passgate-testkit" }
@@ -67,6 +70,8 @@ sha2 = "0.10"
 hkdf = "0.12"
 aes-gcm = "0.10"
 rand = "0.8"
+# SSH key formats; no RSA (Ed25519 and ECDSA only).
+ssh-key = { version = "0.7", default-features = false, features = ["std", "ed25519", "p256", "p384", "p521", "encryption"] }
 hex = "0.4"
 sysinfo = { version = "0.37", default-features = false, features = ["system"] }
 libc = "0.2"
@@ -78,7 +83,7 @@ objc2-foundation = { version = "0.3", default-features = false }
 objc2-security = { version = "0.3", default-features = false }
 objc2-local-authentication = { version = "0.3", default-features = false }
 objc2-service-management = { version = "0.3", default-features = false }
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["net", "process"] }
 rpassword = "7"
 # Checklist for `pgate env import` (docs/decisions/0015-env-import.md); no editor/password prompts.
 dialoguer = { version = "0.12", default-features = false }

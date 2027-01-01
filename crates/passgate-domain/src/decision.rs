@@ -17,6 +17,8 @@ pub enum AllowVia {
     Fresh,
     /// An unexpired grant.
     Grant(GrantId),
+    /// A live SSH unlock of this key for this tab.
+    SshUnlock,
 }
 
 /// Why a request is denied without asking the user.
@@ -36,6 +38,21 @@ pub enum DenyReason {
     Timeout,
     /// The requester could not be identified (INV-11).
     UnidentifiedRequester,
+    /// The client left, so nobody waits for the answer any more.
+    ClientGone,
+    /// The screen is locked, so nobody is there to approve a signature.
+    ScreenLocked,
+    /// No Proton session, so the SSH key could not be read after an approval.
+    NotLoggedIn,
+    /// The SSH key is not offered, or its item is gone or has another name
+    /// than the prompt showed (INV-6).
+    SshKeyUnavailable,
+    /// The agent connection is forwarded to another host, or was bound to
+    /// another SSH session.
+    SshSession,
+    /// Another file is in the place of the agent socket, so the client may be
+    /// a relay that the owner knows nothing of.
+    AgentSocketReplaced,
     /// An internal error happened (INV-11: fail closed).
     InternalError,
 }
@@ -65,8 +82,9 @@ pub enum Decision {
 /// * Operations disabled by policy are denied (INV-10).
 /// * List and read requests covered by a live grant of the same requester,
 ///   kind and scope are allowed (INV-4).
-/// * Everything else needs a fresh approval (INV-1). Writes and admin
-///   operations therefore always need one.
+/// * Everything else needs a fresh approval (INV-1). Writes, admin operations
+///   and signatures therefore always need one here; the daemon checks SSH
+///   unlocks before it asks.
 pub fn evaluate(req: &AccessRequest, grants: &GrantSet, policy: &Policy, now: Timestamp) -> Decision {
     match &req.operation {
         Operation::Run { .. } | Operation::Inject { .. } if !policy.allow_run() => {

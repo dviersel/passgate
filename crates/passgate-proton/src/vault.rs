@@ -8,7 +8,10 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use pass::auth::{Authenticator, ClientConfig, TokioContext, TokioExecutor, TokioOs, TokioRuntime};
 use pass::custom::{CustomFieldContentPayload, CustomFieldPayload, CustomItemCreatePayload};
-use pass::domain::{ExtraFieldKind, Item as UpstreamItem, LocalKeyProvider, Vault, update_field_with_kind};
+use pass::domain::{
+    ExtraFieldKind, Item as UpstreamItem, ItemContent, ItemData, ItemExtraField, ItemExtraFieldContent,
+    LocalKeyProvider, ShareId, SshKeyItem, Vault, update_field_with_kind,
+};
 use pass::login::LoginItemCreatePayload;
 use pass::note::NoteItemCreatePayload;
 use pass::{FirstTimeSetupKey, PassClient, PassSessionStore, SessionStorage};
@@ -16,7 +19,7 @@ use passgate_backend_api::{Item, KeyCell, LoginUi, NewItemSpec, VaultError, Vaul
 use passgate_domain::ItemKind;
 use passgate_domain::naming::UPSTREAM_APP_NAME;
 use passgate_domain::refs::ItemRef;
-use passgate_proto::{FieldChange, ItemSummary, VaultInfo};
+use passgate_proto::{FieldChange, ItemSummary, SecretValue, VaultInfo};
 use tokio::sync::Mutex;
 
 use crate::error::upstream;
@@ -186,6 +189,20 @@ impl ProtonVault {
         Ok((vault, item))
     }
 
+    /// The share of the vault `selector`, refusing when it already has an
+    /// active item titled `title`.
+    async fn share_for_new_item(&self, h: &Handles, selector: &str, title: &str) -> Result<ShareId, VaultError> {
+        let vaults = self.vaults(h).await?;
+        let target = select_vault(&vaults, selector)?;
+        if self.items(h, target).await?.iter().any(|i| is_active(i) && i.content.title == title) {
+            return Err(VaultError::Invalid(format!(
+                "an item titled \"{title}\" already exists in \"{}\"",
+                target.content.name
+            )));
+        }
+        Ok(target.share_id.clone())
+    }
+
     /// Runs `op` with fresh handles (upstream cache cleared) and flushes the
     /// session store afterwards (token refreshes).
     async fn run<T>(&self, op: impl AsyncFnOnce(&Self, &Handles) -> Result<T, VaultError>) -> Result<T, VaultError> {
@@ -322,7 +339,9 @@ impl VaultPort for ProtonVault {
     async fn create(&self, item: NewItemSpec) -> Result<String, VaultError> {
         self.check_unlocked()?;
         let NewItemSpec { vault, kind, title, username, url, password, note, fields } = item;
+        let ssh_key = || VaultError::Invalid("use pgate ssh create".into());
         match kind {
+            ItemKind::SshKey => return Err(ssh_key()),
             ItemKind::Login if note.is_some() => return Err(VaultError::Invalid("a login item takes no note".into())),
             ItemKind::Note | ItemKind::Custom if username.is_some() || url.is_some() || password.is_some() => {
                 return Err(VaultError::Invalid("a note or custom item takes no username, url or password".into()));
@@ -330,15 +349,7 @@ impl VaultPort for ProtonVault {
             _ => {}
         }
         self.run(async |me, h| {
-            let vaults = me.vaults(h).await?;
-            let target = select_vault(&vaults, &vault)?;
-            let share_id = target.share_id.clone();
-            if me.items(h, target).await?.iter().any(|i| is_active(i) && i.content.title == title) {
-                return Err(VaultError::Invalid(format!(
-                    "an item titled \"{title}\" already exists in \"{}\"",
-                    target.content.name
-                )));
-            }
+            let share_id = me.share_for_new_item(h, &vault, &title).await?;
             let extra_fields = hidden_extra_fields(&fields);
             let created = match kind {
                 ItemKind::Login => {
@@ -370,9 +381,48 @@ impl VaultPort for ProtonVault {
                     };
                     h.client.create_custom(&share_id, payload, None).await
                 }
+                ItemKind::SshKey => return Err(ssh_key()),
             };
             match created {
                 Ok(id) => Ok(id.value().to_owned()),
+                Err(e) => Err(me.fail("creating the item", &e).await),
+            }
+        })
+        .await
+    }
+
+    /// `create_items` with one item, because `create_ssh_key` takes no extra
+    /// fields. One request, so there is never an item without its details.
+    async fn create_ssh_key(
+        &self,
+        vault: &str,
+        title: &str,
+        private_key: SecretValue,
+        public_key: &str,
+        details: &[(&str, &str)],
+    ) -> Result<String, VaultError> {
+        self.run(async |me, h| {
+            let share_id = me.share_for_new_item(h, vault, title).await?;
+            let extra_fields = details
+                .iter()
+                .map(|(name, value)| ItemExtraField {
+                    name: (*name).to_owned(),
+                    content: ItemExtraFieldContent::Text((*value).to_owned()),
+                })
+                .collect();
+            let content = ItemContent::SshKey(SshKeyItem {
+                private_key: private_key.expose().to_owned(),
+                public_key: public_key.to_owned(),
+                sections: Vec::new(),
+            });
+            // The error is dropped: it could quote the item (INV-9).
+            let data = ItemData::new(title.to_owned(), String::new(), ItemData::generate_uuid(), content, extra_fields)
+                .map_err(|_| VaultError::Invalid("Proton Pass does not accept this item".into()))?;
+            match h.client.create_items(&share_id, vec![data]).await {
+                Ok(ids) => match ids.first() {
+                    Some(id) => Ok(id.value().to_owned()),
+                    None => Err(VaultError::Upstream("creating the item: no id came back".into())),
+                },
                 Err(e) => Err(me.fail("creating the item", &e).await),
             }
         })

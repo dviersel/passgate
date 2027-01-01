@@ -246,6 +246,9 @@ mod tests {
     #[test]
     fn new_validates_parts() {
         assert!(ItemRef::new("a", "b", Some("c")).is_ok());
+        // Proton share and item ids are padded base64url, 88 characters.
+        let id = format!("-_{}==", "aZ0-_".repeat(17) + "a");
+        assert!(ItemRef::new(&id, &id, None).is_ok());
         assert_eq!(ItemRef::new("a/x", "b", None), Err(RefError::WrongShape));
         assert_eq!(ItemRef::new("a", "b", Some("")), Err(RefError::EmptySegment));
         assert_eq!(ItemRef::new("a", "", None), Err(RefError::EmptySegment));

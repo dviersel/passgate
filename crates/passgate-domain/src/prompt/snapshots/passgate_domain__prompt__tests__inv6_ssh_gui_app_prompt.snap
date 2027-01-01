@@ -1,0 +1,8 @@
+---
+source: crates/passgate-domain/src/prompt/tests.rs
+expression: "prompt_for(&request(1, who, op)).render()"
+---
+Use SSH key "github" (Work) to log in as git
+In IntelliJ IDEA · 2ZEFAR8TH3 · com.jetbrains.intellij · for up to 8 h
+⌨ ssh · Apple · com.apple.ssh · pid 42
+↳ git ← IntelliJ IDEA
