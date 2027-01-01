@@ -5,15 +5,14 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-# All four are in Proton's crypto stack (pgp/rsa via proton-crypto), pinned by
+# All three are in Proton's crypto stack (pgp/rsa via proton-crypto), pinned by
 # the upstream tag (ADR 0002). Not fixable here; revisit on every upstream bump.
 # RSA private-key operations (Marvin) only happen if the account uses RSA keys;
 # Proton accounts created since 2021 use Curve25519.
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "rsa Marvin attack; transitive via proton-crypto/pgp, no fixed rsa release" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa Marvin attack; transitive via proton-crypto/pgp, which need rsa 0.9; the fix is in 0.10" },
     { id = "RUSTSEC-2025-0144", reason = "ML-DSA timing in pgp; Passgate does not use ML-DSA signing" },
     { id = "RUSTSEC-2026-0387", reason = "transitive via proton-crypto; pinned by upstream tag" },
-    { id = "RUSTSEC-2026-0620", reason = "transitive via proton-crypto; pinned by upstream tag" },
 ]
 
 [licenses]
