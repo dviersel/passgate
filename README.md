@@ -240,6 +240,25 @@ pgate completions fish > ~/.config/fish/completions/pgate.fish
 
 Generate the script again after upgrading Passgate to pick up new commands.
 
+### Using direnv
+
+No plugin is needed. [direnv](https://direnv.net) exports the `pass://` references of a project as plain text, and `pgate run` resolves the references it finds in its environment:
+
+```sh
+# .envrc (or set `load_dotenv = true` in direnv.toml to load .env without one)
+dotenv
+```
+
+```sh
+direnv allow
+pgate run -- npm run dev     # one Touch ID; no --env-file needed
+```
+
+- Put double quotes around a reference that contains a space: `API_KEY="pass://Local secrets/myapp/api-key"`. direnv refuses the line without them. `pgate env import` always writes them.
+- `pgate run` asks for every reference in its environment, so inside the directory each run gets all secrets of the project.
+- With `--env-file`, a value in the file wins over the one direnv exported.
+- Do not resolve secrets in `.envrc` (`export API_KEY=$(pgate get …)`). Every program started from that shell would inherit the value, AI agents and install scripts included, until you leave the directory.
+
 ### Exit codes
 
 | Code | Meaning |
