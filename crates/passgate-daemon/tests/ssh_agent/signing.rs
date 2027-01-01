@@ -1224,7 +1224,7 @@ async fn inv11_approved_logout_voids_pending_approvals_at_once() {
     let new = SigningKey::generate_ed25519("other").unwrap();
     h.with_local_key().await;
     let pem = SecretValue::new(new.to_openssh().unwrap().as_str().to_owned());
-    h.vault.create_ssh_key("Work", "other", pem, "").await.unwrap();
+    h.vault.create_ssh_key("Work", "other", pem, "", &[]).await.unwrap();
     h.key_cell.clear();
     let list = h.backend.offered_ssh_keys().unwrap();
 
@@ -1324,7 +1324,7 @@ impl Harness {
     /// Makes a key item, which gets the next id of this vault.
     async fn restore_key(&self, title: &str, pem: &str) {
         self.with_local_key().await;
-        self.vault.create_ssh_key("Work", title, SecretValue::new(pem.to_owned()), "").await.unwrap();
+        self.vault.create_ssh_key("Work", title, SecretValue::new(pem.to_owned()), "", &[]).await.unwrap();
         self.key_cell.clear();
     }
 

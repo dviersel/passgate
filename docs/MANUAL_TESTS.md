@@ -197,7 +197,7 @@ Expected: `pgate-ssh-sign -> pgate`, both owned by `root`.
 1. In the Proton Pass app, open `passgate-test` in `PassgateTest`.
 2. Add a note to the item and save. Do not change or copy the key fields.
 
-Expected: the app shows an SSH key item with a public and a private key, and saves without errors. F7 then shows that the key still works.
+Expected: the app shows an SSH key item with a public and a private key, and the fields `Fingerprint` (the same `SHA256:…` as in `pgate ssh list`) and `Key type` (`Ed25519`), and saves without errors. F7 then shows that the key still works.
 
 - [ ] Result:
 
@@ -347,7 +347,7 @@ Closing the lid normally locks the screen too, which F16 covers already. To test
 **F20 [must] Logout**
 1. In one tab run `git fetch` twice. Expected: the second needs no dialog.
 2. In the same tab: `pgate logout`, then `pgate login`.
-3. `pgate ssh list`. Expected: no keys, because logout clears the list.
+3. `pgate ssh list`. Expected: no keys, because logout clears the list. A `git fetch` at this point fails, and `ssh` may print `UNPROTECTED PRIVATE KEY FILE` about the `.pub` file. That is harmless: it holds only the public key.
 4. `pgate ssh add pass://PassgateTest/passgate-test`. Expected dialog: `offer SSH key "passgate-test" (PassgateTest) to ssh and git`.
 5. `git fetch` in the same tab. Expected: a new dialog.
 

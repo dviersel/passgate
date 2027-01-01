@@ -125,6 +125,8 @@ pgate ssh remove "pass://Work/passgate-github"                                  
 
 Deleting an offered key with `pgate item delete` also stops offering it, and `pgate logout` clears the whole list. A key is listed once: if you import or add it again from another item, the newest item replaces the old one.
 
+In the Proton Pass app, a key that Passgate created or imported also shows its fingerprint and key type. Those two fields are only there for you to read: Passgate always works them out from the key itself.
+
 #### Move one host at a time
 
 Add a block to `~/.ssh/config`, **above** any `Host *` block and any `Host github.com` block you already have, because `ssh` uses the first value it finds. Comment the old `github.com` block out, so that you can go back to it:
@@ -143,6 +145,8 @@ ssh -G github.com | grep -i identityagent   # must name .../Application Support/
 pgate ssh lock                              # so that the next command has to ask
 ssh -T git@github.com                       # must show Passgate's Touch ID dialog, then greet you
 ```
+
+If `ssh` prints `WARNING: UNPROTECTED PRIVATE KEY FILE!` about your `.pub` file, no private key is exposed. It means that Passgate does not offer that key, for example after `pgate logout` or when Passgate is not running, so `ssh` tries to read the public key file as a private key. Offer the key again with `pgate ssh add`; the file's permissions are fine.
 
 No Passgate dialog means Passgate did not serve the key. Hosts without such a block keep using your old agent. To go back, remove the block and uncomment your old `github.com` block.
 

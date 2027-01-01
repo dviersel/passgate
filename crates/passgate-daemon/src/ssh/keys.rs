@@ -115,6 +115,17 @@ fn import_op(vault: &str, title: &str, fingerprint: String) -> Operation {
     Operation::ImportSshKey { vault, title, fingerprint: KeyFingerprint(fingerprint) }
 }
 
+/// The everyday name of a key type, for people.
+fn key_type(algorithm: &str) -> &str {
+    match algorithm {
+        "ssh-ed25519" => "Ed25519",
+        "ecdsa-sha2-nistp256" => "ECDSA P-256",
+        "ecdsa-sha2-nistp384" => "ECDSA P-384",
+        "ecdsa-sha2-nistp521" => "ECDSA P-521",
+        other => other,
+    }
+}
+
 impl Daemon {
     /// Checks an SSH request and names the operation to approve. Nothing is
     /// read or changed here. While writes are off no key is generated or
@@ -286,10 +297,12 @@ impl Daemon {
         let public = key.public();
         let pem = key.to_openssh().map_err(internal)?;
         let private_key = SecretValue::new(pem.as_str().to_owned());
+        // For people who look in the Proton Pass app; never read back.
+        let details = [("Fingerprint", public.fingerprint.as_str()), ("Key type", key_type(&public.algorithm))];
         let id = self
             .c
             .vault
-            .create_ssh_key(&vault.id, &title, private_key, &public.line)
+            .create_ssh_key(&vault.id, &title, private_key, &public.line, &details)
             .await
             .map_err(|e| vault_err(&e))?;
         let entry = OfferedKey {

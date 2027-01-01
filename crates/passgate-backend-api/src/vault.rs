@@ -111,12 +111,15 @@ pub trait VaultPort: Send + Sync {
     /// Creates an SSH key item without a passphrase; returns its id. Like
     /// [`VaultPort::create`], it refuses the title of an existing active
     /// item in the vault. The private key is never put in an error (INV-9).
+    /// `details` are names and values the vault's own app shows as plain text
+    /// next to the key. They are for people only: nothing reads them back.
     async fn create_ssh_key(
         &self,
         vault: &str,
         title: &str,
         private_key: SecretValue,
         public_key: &str,
+        details: &[(&str, &str)],
     ) -> Result<String, VaultError>;
     /// Changes fields of an item.
     async fn edit(&self, reference: &ItemRef, changes: Vec<FieldChange>) -> Result<(), VaultError>;

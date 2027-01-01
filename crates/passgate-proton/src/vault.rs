@@ -8,10 +8,12 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use pass::auth::{Authenticator, ClientConfig, TokioContext, TokioExecutor, TokioOs, TokioRuntime};
 use pass::custom::{CustomFieldContentPayload, CustomFieldPayload, CustomItemCreatePayload};
-use pass::domain::{ExtraFieldKind, Item as UpstreamItem, LocalKeyProvider, ShareId, Vault, update_field_with_kind};
+use pass::domain::{
+    ExtraFieldKind, Item as UpstreamItem, ItemContent, ItemData, ItemExtraField, ItemExtraFieldContent,
+    LocalKeyProvider, ShareId, SshKeyItem, Vault, update_field_with_kind,
+};
 use pass::login::LoginItemCreatePayload;
 use pass::note::NoteItemCreatePayload;
-use pass::ssh_key::SshKeyItemCreatePayload;
 use pass::{FirstTimeSetupKey, PassClient, PassSessionStore, SessionStorage};
 use passgate_backend_api::{Item, KeyCell, LoginUi, NewItemSpec, VaultError, VaultPort, VaultStatus};
 use passgate_domain::ItemKind;
@@ -389,24 +391,38 @@ impl VaultPort for ProtonVault {
         .await
     }
 
-    /// `create_ssh_key` without a passphrase.
+    /// `create_items` with one item, because `create_ssh_key` takes no extra
+    /// fields. One request, so there is never an item without its details.
     async fn create_ssh_key(
         &self,
         vault: &str,
         title: &str,
         private_key: SecretValue,
         public_key: &str,
+        details: &[(&str, &str)],
     ) -> Result<String, VaultError> {
         self.run(async |me, h| {
             let share_id = me.share_for_new_item(h, vault, title).await?;
-            let payload = SshKeyItemCreatePayload {
-                title: title.to_owned(),
+            let extra_fields = details
+                .iter()
+                .map(|(name, value)| ItemExtraField {
+                    name: (*name).to_owned(),
+                    content: ItemExtraFieldContent::Text((*value).to_owned()),
+                })
+                .collect();
+            let content = ItemContent::SshKey(SshKeyItem {
                 private_key: private_key.expose().to_owned(),
                 public_key: public_key.to_owned(),
-                passphrase: None,
-            };
-            match h.client.create_ssh_key(&share_id, payload, None).await {
-                Ok(id) => Ok(id.value().to_owned()),
+                sections: Vec::new(),
+            });
+            // The error is dropped: it could quote the item (INV-9).
+            let data = ItemData::new(title.to_owned(), String::new(), ItemData::generate_uuid(), content, extra_fields)
+                .map_err(|_| VaultError::Invalid("Proton Pass does not accept this item".into()))?;
+            match h.client.create_items(&share_id, vec![data]).await {
+                Ok(ids) => match ids.first() {
+                    Some(id) => Ok(id.value().to_owned()),
+                    None => Err(VaultError::Upstream("creating the item: no id came back".into())),
+                },
                 Err(e) => Err(me.fail("creating the item", &e).await),
             }
         })

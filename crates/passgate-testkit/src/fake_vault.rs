@@ -378,6 +378,7 @@ impl VaultPort for FakeVault {
         title: &str,
         private_key: SecretValue,
         public_key: &str,
+        details: &[(&str, &str)],
     ) -> Result<String, VaultError> {
         self.writes_started.fetch_add(1, Ordering::SeqCst);
         let _open = self.writes.read().await;
@@ -385,10 +386,11 @@ impl VaultPort for FakeVault {
         let vault = vault_for_new_item(&s, vault, title)?;
         let id = format!("item-new-{}", s.next_id);
         s.next_id += 1;
-        let fields = vec![
+        let mut fields = vec![
             ("private_key".to_owned(), true, private_key.expose().to_owned()),
             ("public_key".to_owned(), false, public_key.to_owned()),
         ];
+        fields.extend(details.iter().map(|(name, value)| ((*name).to_owned(), false, (*value).to_owned())));
         s.items.push(StoredItem { id: id.clone(), vault, title: title.to_owned(), kind: "ssh_key".into(), fields });
         Ok(id)
     }

@@ -22,7 +22,7 @@ pub async fn locked_vault_refuses_data_access(v: &dyn VaultPort, key: &KeyCell, 
     assert!(matches!(v.list_items(None).await, Err(VaultError::Locked)));
     assert!(matches!(v.read_item(item).await, Err(VaultError::Locked)));
     assert!(matches!(v.delete(item).await, Err(VaultError::Locked)));
-    let create = v.create_ssh_key(item.vault(), "locked", SecretValue::new("unused".into()), "unused").await;
+    let create = v.create_ssh_key(item.vault(), "locked", SecretValue::new("unused".into()), "unused", &[]).await;
     assert!(matches!(create, Err(VaultError::Locked)));
 }
 
@@ -33,8 +33,11 @@ pub async fn locked_vault_refuses_data_access(v: &dyn VaultPort, key: &KeyCell, 
 pub async fn ssh_key_round_trip(v: &dyn VaultPort, key: &KeyCell, unlock: LocalKey, vault: &str) {
     key.set(unlock);
     let (private_key, public_key) = canary::ssh_key();
-    let create =
-        || v.create_ssh_key(vault, SSH_CONTRACT_TITLE, SecretValue::new(private_key.expose().to_owned()), &public_key);
+    let details = [("Fingerprint", "SHA256:contract"), ("Key type", "Ed25519")];
+    let create = || {
+        let private_key = SecretValue::new(private_key.expose().to_owned());
+        v.create_ssh_key(vault, SSH_CONTRACT_TITLE, private_key, &public_key, &details)
+    };
     let id = create().await.expect("create SSH key");
     let vaults = v.list_vaults().await.expect("list vaults");
     let vault_id = &vaults.iter().find(|x| x.name == vault).expect("vault").id;
@@ -51,6 +54,11 @@ pub async fn ssh_key_round_trip(v: &dyn VaultPort, key: &KeyCell, unlock: LocalK
     let public = item.field("public_key").expect("public_key");
     assert!(!public.secret);
     assert_eq!(public.value.expose(), public_key);
+    for (name, value) in details {
+        let detail = item.field(name).expect(name);
+        assert!(!detail.secret, "{name}");
+        assert_eq!(detail.value.expose(), value);
+    }
 
     assert!(matches!(create().await, Err(VaultError::Invalid(_))), "duplicate title");
 

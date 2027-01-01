@@ -91,7 +91,7 @@ fn pem_with_comment(comment: &str) -> String {
 async fn stored_elsewhere(h: &Harness, title: &str, private_key: &str, public_key: &str) {
     // A read grant keeps the key in memory, so the vault can be written.
     approved(h, get("pass://Test/Github/password")).await;
-    h.vault.create_ssh_key("Work", title, SecretValue::new(private_key.to_owned()), public_key).await.unwrap();
+    h.vault.create_ssh_key("Work", title, SecretValue::new(private_key.to_owned()), public_key, &[]).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -273,6 +273,22 @@ async fn duplicate_title_is_refused_and_not_offered() {
         assert!(refusal(&response).contains("already exists"), "{response:?}");
     }
     assert!(offered(&h).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_item_shows_the_fingerprint_and_key_type() {
+    let h = Harness::start().await;
+    let made = key_of(approved(&h, create("made")).await);
+    let imported = key_of(approved(&h, import("imported", ssh_key().0.expose(), None, None)).await);
+    // A read grant keeps the key in memory, so the vault can be read.
+    approved(&h, get("pass://Test/Github/password")).await;
+    for key in [made, imported] {
+        let reference = ItemRef::new("Work", &key.title, None).unwrap();
+        let item = h.vault.read_item(&reference).await.unwrap();
+        let shown = |name: &str| item.field(name).map(|f| (f.secret, f.value.expose().to_owned()));
+        assert_eq!(shown("Fingerprint"), Some((false, key.fingerprint)));
+        assert_eq!(shown("Key type"), Some((false, "Ed25519".to_owned())));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
