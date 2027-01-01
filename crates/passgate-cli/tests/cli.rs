@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use assert_cmd::Command;
 use passgate_backend_api::{KeyCell, KeyGuard};
-use passgate_backend_fake::{FakeBackend, FakePeerIdentifier};
+use passgate_backend_fake::{FakeBackend, FakePeerIdentifier, FakeSession};
 use passgate_daemon::clock::SystemClock;
 use passgate_daemon::policy_store::PolicyStore;
 use passgate_daemon::{Components, Daemon};
@@ -39,13 +39,16 @@ impl Env {
             key_cell,
             clock: Arc::new(SystemClock::default()),
             sound: Arc::new(passgate_daemon::NoSound),
+            session: Arc::new(FakeSession::default()),
         };
         let daemon = Arc::new(Daemon::new(c, dir.path(), true).unwrap());
         let socket = dir.path().join("pgated.sock");
         let s2 = socket.clone();
         rt.block_on(async move {
             let listener = tokio::net::UnixListener::bind(&s2).unwrap();
-            tokio::spawn(daemon.serve(listener));
+            tokio::spawn(Arc::clone(&daemon).serve(listener));
+            let agent = tokio::net::UnixListener::bind(s2.with_file_name("agent.sock")).unwrap();
+            tokio::spawn(daemon.serve_agent(agent));
         });
         Self { dir, socket, _rt: rt }
     }
@@ -585,4 +588,241 @@ fn env_import_refuses_existing_backup_before_the_checklist() {
     assert_eq!(e.prompt_count(), 0);
     assert_eq!(std::fs::read_to_string(&f).unwrap(), src);
     assert_eq!(std::fs::read_to_string(backup_of(&f)).unwrap(), "old");
+}
+
+/// Runs `pgate ssh ...` and returns (stdout, stderr).
+fn ssh(e: &Env, args: &[&str], stdin: &str) -> (String, String) {
+    let out = e.pgate().arg("ssh").args(args).write_stdin(stdin).assert().success().get_output().clone();
+    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+#[test]
+fn ssh_create_prints_only_the_public_key_on_stdout() {
+    let e = Env::start();
+    e.user("approve");
+    let (out, err) = ssh(&e, &["create", "--vault", "Work", "--title", "GitHub (work)"], "");
+    assert!(out.starts_with("ssh-ed25519 ") && out.ends_with(" GitHub (work)\n"), "{out:?}");
+    assert_eq!(out.lines().count(), 1);
+    for line in [
+        "Save the public key as ~/.ssh/github-work.pub, then add this above any \"Host *\" in ~/.ssh/config:",
+        "Host github.com",
+        "  IdentityAgent \"~/Library/Application Support/Passgate/agent.sock\"",
+        "  IdentityFile ~/.ssh/github-work.pub",
+        "  IdentitiesOnly yes",
+        "To sign git commits with this key:",
+        "  git config --global gpg.format ssh",
+        "  git config --global gpg.ssh.program /usr/local/bin/pgate-ssh-sign",
+        "  git config --global user.signingkey ~/.ssh/github-work.pub",
+    ] {
+        assert!(err.lines().any(|l| l == line), "{line:?} not in {err}");
+    }
+}
+
+#[test]
+fn ssh_create_denied_prints_nothing_on_stdout() {
+    let e = Env::start();
+    e.user("cancel");
+    e.pgate()
+        .args(["ssh", "create", "--vault", "Work", "--title", "k"])
+        .assert()
+        .code(3)
+        .stdout("")
+        .stderr(predicate::str::contains("not approved").and(predicate::str::contains("IdentityFile").not()));
+}
+
+#[test]
+fn ssh_import_reads_stdin_and_never_echoes_it() {
+    let e = Env::start();
+    e.user("approve");
+    let (pem, public) = passgate_testkit::canary::ssh_key();
+    let (out, err) = ssh(&e, &["import", "--vault", "Work", "--title", "k"], pem.expose());
+    assert_eq!(out, format!("{public}\n"));
+    assert_no_canary("stderr of ssh import", &err);
+    // Refused input is not echoed either.
+    let damaged = pem.expose().replace("-----END", "-----");
+    e.pgate()
+        .args(["ssh", "import", "--vault", "Work", "--title", "k2"])
+        .write_stdin(damaged)
+        .assert()
+        .code(8)
+        .stdout("")
+        .stderr("pgate: not a valid OpenSSH key\n");
+}
+
+#[test]
+fn ssh_import_refuses_before_the_daemon_is_asked() {
+    let e = Env::start();
+    e.user("approve");
+    let import = |stdin: String| {
+        let mut c = e.pgate();
+        c.args(["ssh", "import", "--vault", "Work", "--title", "k"]).write_stdin(stdin);
+        c.assert().stdout("")
+    };
+    for label in ["RSA PRIVATE KEY", "DSA PRIVATE KEY", "EC PRIVATE KEY", "PRIVATE KEY", "ENCRYPTED PRIVATE KEY"] {
+        import(format!("-----BEGIN {label}-----\nAAAA\n-----END {label}-----\n")).code(8).stderr(
+            predicate::str::contains("not in OpenSSH format").and(predicate::str::contains("ssh-keygen -p -f <file>")),
+        );
+    }
+    // Encrypted, and no terminal to type the passphrase on.
+    let keygen = "/usr/bin/ssh-keygen";
+    if std::path::Path::new(keygen).exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        let made = std::process::Command::new(keygen)
+            .args(["-q", "-t", "ed25519", "-N", "correct horse", "-f"])
+            .arg(&file)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        import(std::fs::read_to_string(file).unwrap()).code(2).stderr(predicate::str::contains("passphrase"));
+    } else {
+        eprintln!("skipped in part: no {keygen} on this machine");
+    }
+    import("x".repeat(64 * 1024 + 1)).code(8).stderr(predicate::str::contains("larger than 64 KiB"));
+    assert_eq!(e.prompt_count(), 0);
+}
+
+#[test]
+fn ssh_create_rejects_type_pq() {
+    let e = Env::start();
+    e.user("approve");
+    e.pgate().args(["ssh", "create", "--vault", "Work", "--title", "k", "--type", "pq"]).assert().code(2).stdout("");
+    assert_eq!(e.prompt_count(), 0);
+    ssh(&e, &["create", "--vault", "Work", "--title", "k", "--type", "ed25519"], "");
+}
+
+#[test]
+fn ssh_list_add_remove_and_lock() {
+    let e = Env::start();
+    e.user("approve");
+    let (public, _) = ssh(&e, &["create", "--vault", "Work", "--title", "k", "--comment", "me"], "");
+    let (listed, _) = ssh(&e, &["list"], "");
+    assert!(listed.starts_with("Work/k\tssh-ed25519\tSHA256:") && listed.ends_with("\tlocked\n"), "{listed:?}");
+    let out = e.pgate().args(["ssh", "list", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v[0]["public_key"], public.trim_end());
+    assert_eq!((&v[0]["title"], &v[0]["vault"], &v[0]["unlocked_here"]), (&"k".into(), &"Work".into(), &false.into()));
+    let (out, err) = ssh(&e, &["remove", "pass://Work/k"], "");
+    assert!(out.is_empty() && err.contains("No longer offered"), "{out:?} {err:?}");
+    assert_eq!(ssh(&e, &["list"], "").0, "");
+    let (out, err) = ssh(&e, &["add", "pass://Work/k"], "");
+    assert_eq!(out, public);
+    assert!(err.contains("IdentityFile ~/.ssh/k.pub"), "{err}");
+    e.user("cancel");
+    assert_eq!(ssh(&e, &["lock"], "").0, "");
+}
+
+#[test]
+fn policy_show_includes_ssh_unlock() {
+    let e = Env::start();
+    e.pgate()
+        .args(["policy", "show"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ssh-unlock           28800 s\n"));
+    let out = e.pgate().args(["policy", "show", "--json"]).output().unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["ssh_unlock_secs"], 28800);
+}
+
+#[test]
+fn policy_set_ssh_unlock() {
+    let e = Env::start();
+    e.pgate().args(["policy", "set", "ssh-unlock", "8h"]).assert().code(8);
+    e.pgate().args(["policy", "set", "ssh-unlock", "86401"]).assert().code(8);
+    assert_eq!(e.prompt_count(), 0, "invalid values are rejected before prompting");
+    e.user("approve");
+    e.pgate()
+        .args(["policy", "set", "ssh-unlock", "0"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ssh-unlock           0 s\n"));
+    let unknown = e.pgate().args(["policy", "set", "nope", "1"]).assert().code(8);
+    assert!(String::from_utf8_lossy(&unknown.get_output().stderr).contains("ssh-unlock"));
+}
+
+const SSH_KEYGEN: &str = "/usr/bin/ssh-keygen";
+
+/// `pgate` under its second name, as the installed symlink gives it.
+fn sign_helper(dir: &Path) -> PathBuf {
+    let helper = dir.join("pgate-ssh-sign");
+    std::os::unix::fs::symlink(assert_cmd::cargo::cargo_bin("pgate"), &helper).unwrap();
+    helper
+}
+
+#[test]
+fn git_commit_is_signed_through_the_helper() {
+    let has_git = std::process::Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
+    if !has_git || !Path::new(SSH_KEYGEN).exists() {
+        eprintln!("skipped: needs git and {SSH_KEYGEN}");
+        return;
+    }
+    let e = Env::start();
+    e.user("approve");
+    let (public, _) = ssh(&e, &["create", "--vault", "Work", "--title", "git"], "");
+    let helper = sign_helper(e.dir.path());
+    std::fs::write(e.path("key.pub"), &public).unwrap();
+    std::fs::write(e.path("allowed_signers"), format!("test@example.com {public}")).unwrap();
+    let config = format!(
+        "[user]\n\tname = Test\n\temail = test@example.com\n\tsigningkey = {}\n\
+         [gpg]\n\tformat = ssh\n\
+         [gpg \"ssh\"]\n\tprogram = {}\n\tallowedSignersFile = {}\n",
+        e.path("key.pub").display(),
+        helper.display(),
+        e.path("allowed_signers").display(),
+    );
+    std::fs::write(e.path("gitconfig"), config).unwrap();
+    std::fs::create_dir(e.path("repo")).unwrap();
+    // A cleared environment: neither the user's git config nor their SSH
+    // agent can take part.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(e.path("repo"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", e.dir.path())
+            .env("TMPDIR", e.dir.path())
+            .env("GIT_CONFIG_GLOBAL", e.path("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PASSGATE_AGENT_SOCKET", e.path("agent.sock"))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "git {args:?}: {stderr}");
+        stderr
+    };
+    git(&["init", "--quiet"]);
+    let before = e.prompt_count();
+    git(&["commit", "--quiet", "--allow-empty", "-S", "-m", "signed"]);
+    let verified = git(&["verify-commit", "HEAD"]);
+    assert!(verified.contains("Good \"git\" signature for test@example.com"), "{verified}");
+    assert_eq!(e.prompt_count(), before + 1, "one prompt, for the signature");
+}
+
+#[test]
+fn sign_helper_passes_arguments_streams_and_exit_code_through() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    if !Path::new(SSH_KEYGEN).exists() {
+        eprintln!("skipped: no {SSH_KEYGEN} on this machine");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let helper = sign_helper(dir.path());
+    let (_, public) = passgate_testkit::canary::ssh_key();
+    // A file name that is not UTF-8 and does not exist, and a key on stdin.
+    let missing = OsStr::from_bytes(b"no-such-\xff-file");
+    let cases: [(&[&OsStr], &str); 2] =
+        [(&["-l".as_ref(), "-f".as_ref(), missing], ""), (&["-l".as_ref(), "-f".as_ref(), "-".as_ref()], &public)];
+    for (args, stdin) in cases {
+        let run = |program: &Path| {
+            let mut c = Command::from_std(std::process::Command::new(program));
+            c.args(args).current_dir(dir.path()).env("HOME", dir.path()).write_stdin(stdin).output().unwrap()
+        };
+        let (ours, real) = (run(&helper), run(Path::new(SSH_KEYGEN)));
+        assert_eq!(ours.status.code(), real.status.code(), "{args:?}");
+        assert_eq!((ours.stdout, ours.stderr), (real.stdout, real.stderr), "{args:?}");
+    }
 }

@@ -28,6 +28,8 @@ pub enum Scope {
     },
     /// One field of an item, or the whole item when the ref has no field.
     Item(ItemRef),
+    /// The list of SSH keys.
+    SshKeyList,
 }
 
 impl Scope {

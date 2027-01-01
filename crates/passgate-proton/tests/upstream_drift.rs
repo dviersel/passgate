@@ -13,9 +13,9 @@ use parking_lot::RwLock;
 use pass::auth::{Authenticator, ClientConfig, TokioClient, TokioContext, TokioExecutor, TokioOs, TokioRuntime};
 use pass::domain::{
     CoreEventStorage, CursorEntry, DataStorage, DecryptedFolderKey, DecryptedShareKey, ExtraFieldKind, Field, FolderId,
-    FolderKeyStorage, Item, ItemContent, ItemData, ItemId, ItemState, LocalKey, LocalKeyProvider, NoopTelemetryHandler,
-    OrganizationPolicyEntry, OrganizationPolicyStorage, ShareId, ShareKeyStorage, UpdateFieldResult, Vault,
-    update_field_with_kind,
+    FolderKeyStorage, Item, ItemContent, ItemData, ItemExtraField, ItemExtraFieldContent, ItemId, ItemState, LocalKey,
+    LocalKeyProvider, NoopTelemetryHandler, OrganizationPolicyEntry, OrganizationPolicyStorage, ShareId,
+    ShareKeyStorage, SshKeyItem, UpdateFieldResult, Vault, update_field_with_kind,
 };
 use pass::login::LoginItemCreatePayload;
 use pass::note::NoteItemCreatePayload;
@@ -51,6 +51,11 @@ async fn client_surface(c: &PassClient<TokioContext>, share: &ShareId, id: &Item
     let _: ItemId = c.create_login(share, login, None).await?;
     let note = NoteItemCreatePayload { title: String::new(), note: None, extra_fields: Vec::new() };
     let _: ItemId = c.create_note(share, note, None).await?;
+    let ssh_key = SshKeyItem { private_key: String::new(), public_key: String::new(), sections: Vec::new() };
+    let detail = ItemExtraField { name: String::new(), content: ItemExtraFieldContent::Text(String::new()) };
+    let content = ItemContent::SshKey(ssh_key);
+    let data = ItemData::new(String::new(), String::new(), ItemData::generate_uuid(), content, vec![detail])?;
+    let _: Vec<ItemId> = c.create_items(share, vec![data]).await?;
     Ok(())
 }
 

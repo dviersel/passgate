@@ -1,0 +1,8 @@
+---
+source: crates/passgate-domain/src/prompt/tests.rs
+expression: "sign_prompt(sign(git_login(), Some(terminal()), 28_800,\nSome(\"claude\"))).render()"
+---
+Use SSH key "github" (Work) to log in as git
+In this tab for up to 8 h
+⌨ ssh · Apple · com.apple.ssh · pid 42
+↳ git ← zsh ← claude ← zsh ← Warp

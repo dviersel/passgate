@@ -10,6 +10,7 @@ use crate::identity::{CodeSignature, ProcessIdentity, ProcessSummary};
 use crate::operation::{AccessRequest, ItemKind, MaskedDiff, Operation, PolicyChange, RequestId};
 use crate::refs::ItemRef;
 use crate::sound::SystemSound;
+use crate::ssh::{KeyFingerprint, SshUse, Tab};
 use crate::time::Timestamp;
 
 pub fn r(s: &str) -> ItemRef {
@@ -46,6 +47,35 @@ pub fn arb_targets() -> impl Strategy<Value = BTreeSet<ItemRef>> {
     proptest::collection::btree_set(arb_ref(), 1..5)
 }
 
+fn arb_sign() -> impl Strategy<Value = Operation> {
+    let usage = prop_oneof![
+        ".{0,80}".prop_map(|user| SshUse::Login { user }),
+        Just(SshUse::GitSignature),
+        ".{0,80}".prop_map(|namespace| SshUse::OtherSignature { namespace }),
+    ];
+    let tab = proptest::option::of(prop_oneof![
+        Just(Tab::Terminal { device: 1, leader_pid: 2, leader_version: 3 }),
+        (".{0,80}", arb_signature()).prop_map(|(name, signature)| Tab::App {
+            pid: 2,
+            pid_version: 3,
+            executable: PathBuf::from("/x"),
+            name,
+            signature,
+        }),
+    ]);
+    (".{0,80}", ".{0,80}", usage, tab, 0u64..90_000, proptest::option::of(".{0,80}")).prop_map(
+        |(title, vault, usage, tab, unlock_secs, program)| Operation::SshSign {
+            title,
+            vault,
+            fingerprint: KeyFingerprint("SHA256:abc".into()),
+            usage,
+            tab,
+            unlock_secs,
+            program,
+        },
+    )
+}
+
 pub fn arb_operation() -> impl Strategy<Value = Operation> {
     prop_oneof![
         Just(Operation::ListVaults),
@@ -62,6 +92,16 @@ pub fn arb_operation() -> impl Strategy<Value = Operation> {
         Just(Operation::Login),
         Just(Operation::Logout),
         Just(Operation::ReadAudit),
+        Just(Operation::ImportSshKey {
+            vault: "a".into(),
+            title: "t".into(),
+            fingerprint: KeyFingerprint("SHA256:abc".into()),
+        }),
+        arb_ref().prop_map(|r| Operation::OfferSshKey { target: r.without_field() }),
+        arb_ref().prop_map(|r| Operation::WithdrawSshKey { target: r.without_field() }),
+        Just(Operation::ListSshKeys),
+        arb_sign(),
+        (0u64..90_000).prop_map(|s| Operation::ChangePolicy { change: PolicyChange::SshUnlock(s) }),
         (0u64..400).prop_map(|s| Operation::ChangePolicy { change: PolicyChange::GrantTtl(s) }),
         proptest::option::of(proptest::sample::select(SystemSound::ALL.to_vec()))
             .prop_map(|s| Operation::ChangePolicy { change: PolicyChange::PromptSound(s) }),
@@ -69,15 +109,24 @@ pub fn arb_operation() -> impl Strategy<Value = Operation> {
     ]
 }
 
-pub fn arb_identity() -> impl Strategy<Value = ProcessIdentity> {
-    let signature = prop_oneof![
+fn arb_signature() -> impl Strategy<Value = CodeSignature> {
+    prop_oneof![
         Just(CodeSignature::Apple { signing_id: "com.apple.bash".into() }),
         Just(CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.example.tool".into() }),
         // Malformed: must never be shown as Apple.
         Just(CodeSignature::Signed { team_id: String::new(), signing_id: "com.apple.fake".into() }),
         Just(CodeSignature::Unsigned),
-    ];
-    (1u32..4, 1u64..3, prop_oneof![Just("/bin/bash"), Just("/bin/zsh")], signature).prop_map(|(pid, v, exe, sig)| {
-        ProcessIdentity { pid, pid_version: v, executable: PathBuf::from(exe), code_signature: sig, ..identity(pid) }
-    })
+    ]
+}
+
+pub fn arb_identity() -> impl Strategy<Value = ProcessIdentity> {
+    (1u32..4, 1u64..3, prop_oneof![Just("/bin/bash"), Just("/bin/zsh")], arb_signature()).prop_map(
+        |(pid, v, exe, sig)| ProcessIdentity {
+            pid,
+            pid_version: v,
+            executable: PathBuf::from(exe),
+            code_signature: sig,
+            ..identity(pid)
+        },
+    )
 }

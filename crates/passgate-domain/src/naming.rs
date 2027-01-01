@@ -29,6 +29,13 @@ pub const STATE_DIR_NAME: &str = "Passgate";
 pub const SOCKET_FILE_NAME: &str = "pgated.sock";
 /// URL scheme of secret references.
 pub const REF_SCHEME: &str = "pass://";
+/// File name of the SSH agent socket inside the state directory.
+pub const AGENT_SOCKET_FILE_NAME: &str = "agent.sock";
+/// Name of the git signing helper.
+pub const SSH_SIGN_BINARY: &str = "pgate-ssh-sign";
+/// Where every way of installing puts the git signing helper. Apps started
+/// from the Dock do not have `/usr/local/bin` on their `PATH`.
+pub const SSH_SIGN_PATH: &str = "/usr/local/bin/pgate-ssh-sign";
 
 /// Most fields a new item may be created with in one request.
 pub const MAX_NEW_ITEM_FIELDS: usize = 200;
@@ -42,7 +49,7 @@ pub fn new_field_problem(kind: ItemKind, name: &str) -> Option<&'static str> {
     }
     let builtin: &[&str] = match kind {
         ItemKind::Login => &["title", "note", "username", "password", "email", "url", "urls", "totp", "totp_uri"],
-        ItemKind::Note | ItemKind::Custom => &["title", "note"],
+        ItemKind::Note | ItemKind::Custom | ItemKind::SshKey => &["title", "note"],
     };
     builtin.iter().any(|b| b.eq_ignore_ascii_case(name)).then_some("reserved field name")
 }

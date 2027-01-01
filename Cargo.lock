@@ -3589,6 +3589,7 @@ dependencies = [
  "passgate-daemon",
  "passgate-domain",
  "passgate-proto",
+ "passgate-ssh",
  "passgate-testkit",
  "predicates",
  "rpassword",
@@ -3616,6 +3617,7 @@ dependencies = [
  "passgate-domain",
  "passgate-proto",
  "passgate-proton",
+ "passgate-ssh",
  "passgate-testkit",
  "rustix 1.1.6",
  "serde",
@@ -3676,6 +3678,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "passgate-ssh"
+version = "0.4.0"
+dependencies = [
+ "rand 0.8.8",
+ "signature 3.0.0",
+ "ssh-key",
+ "tempfile",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
 name = "passgate-testkit"
 version = "0.4.0"
 dependencies = [
@@ -3683,6 +3697,7 @@ dependencies = [
  "passgate-backend-api",
  "passgate-domain",
  "passgate-proto",
+ "ssh-key",
  "tokio",
 ]
 

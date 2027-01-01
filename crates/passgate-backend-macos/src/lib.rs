@@ -5,7 +5,9 @@
 //!   Secure Enclave key guard ([`KeyGuard`]) keeping the local key wrapped
 //!   by a biometry-bound, access-group-bound hardware key (INV-2, INV-3).
 //! * [`MacPeerIdentifier`]: identifies the requester from the kernel audit
-//!   token of the `pgate` client (D10, INV-11).
+//!   token of the `pgate` client (D10, INV-11), and clients of the SSH agent
+//!   socket together with their terminal tab (INV-4).
+//! * [`MacSessionMonitor`]: notices a locked screen, a sleep or a closed tab.
 //! * [`MacDaemonVerifier`] and [`verify_own_signature`]: code-signing
 //!   checks that only the genuine daemon is talked to and runs (INV-8).
 //!
@@ -25,13 +27,17 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod fsutil;
 #[cfg(target_os = "macos")]
-mod generation;
+mod keychain_item;
 #[cfg(target_os = "macos")]
 mod keyguard;
 #[cfg(target_os = "macos")]
 mod peer;
 #[cfg(target_os = "macos")]
 mod service;
+#[cfg(target_os = "macos")]
+mod session;
+#[cfg(target_os = "macos")]
+mod tab;
 
 /// The text shown in the Touch ID dialog: the daemon-built prompt, verbatim
 /// except for the first letter. macOS shows it after "Passgate is trying
@@ -67,6 +73,8 @@ pub use keyguard::WRAPPED_FILE;
 pub use peer::MacPeerIdentifier;
 #[cfg(target_os = "macos")]
 pub use service::{AGENT_PLIST, AgentStatus, agent_status, register_agent, unregister_agent};
+#[cfg(target_os = "macos")]
+pub use session::MacSessionMonitor;
 
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -88,8 +96,8 @@ pub struct MacConfig {
     pub access_group: String,
     /// Application tag of the Secure Enclave key.
     pub key_tag: String,
-    /// Service name of the keychain item holding the policy generation
-    /// (INV-10, ADR 0013).
+    /// Service name of the keychain items holding the policy generation
+    /// (INV-10, ADR 0013) and the offered SSH keys.
     pub generation_service: String,
     /// Daemon state directory; holds `local.key.wrapped` (0600).
     pub state_dir: PathBuf,

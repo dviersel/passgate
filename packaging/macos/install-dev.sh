@@ -7,6 +7,15 @@ source "$(dirname "$0")/common.sh"
 [ -d "$APP" ] || { echo "run build-app.sh and sign.sh first" >&2; exit 1; }
 INSTALLED=/Applications/Passgate.app
 UID_NOW="$(id -u)"
+# pgate under a second name, for git commit signing.
+SIGN=/usr/local/bin/pgate-ssh-sign
+# Checked before anything changes: never overwrite what is not our link.
+if [ -e "$SIGN" ] || [ -L "$SIGN" ]; then
+  if [ ! -L "$SIGN" ] || [ "$(readlink "$SIGN")" != pgate ]; then
+    echo "ERROR: $SIGN exists and is not Passgate's link to pgate. Move it away and rerun." >&2
+    exit 1
+  fi
+fi
 
 # Remove a legacy agent from ~/Library/LaunchAgents (installs before ADR 0007 was revised).
 LEGACY="$HOME/Library/LaunchAgents/$BUNDLE_ID.plist"
@@ -23,6 +32,7 @@ fi
 sudo rm -rf "$INSTALLED"
 sudo ditto "$APP" "$INSTALLED"
 sudo install -m 0755 -o root -g wheel "$DIST/pgate" /usr/local/bin/pgate
+[ -L "$SIGN" ] || sudo ln -s pgate "$SIGN"
 
 # Register as the user (not root): the agent runs in the user's session.
 # Retry briefly: right after the old job is booted out, launchd can still

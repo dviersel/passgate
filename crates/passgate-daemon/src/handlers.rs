@@ -22,12 +22,19 @@ use crate::Daemon;
 use crate::access::ApprovalMode;
 use crate::conn::Conn;
 use crate::policy_store::strictest;
+use crate::ssh::keys::SshJob;
 
-fn err(code: ErrorCode, message: impl Into<String>) -> Response {
+pub(crate) fn err(code: ErrorCode, message: impl Into<String>) -> Response {
     Response::Error { code, message: message.into() }
 }
 
-fn denied(reason: DenyReason) -> Response {
+/// A request after the checks that need no approval.
+enum Work {
+    Item(Request),
+    Ssh(SshJob),
+}
+
+pub(crate) fn denied(reason: DenyReason) -> Response {
     let msg = match reason {
         DenyReason::RunDisabled => "run and inject are disabled by policy",
         DenyReason::WritesDisabled => "writes are disabled by policy",
@@ -36,14 +43,22 @@ fn denied(reason: DenyReason) -> Response {
         DenyReason::NotApproved => "not approved",
         DenyReason::Timeout => "approval timed out",
         DenyReason::UnidentifiedRequester => "cannot identify the requesting process",
+        DenyReason::ClientGone => "the client left",
+        DenyReason::ScreenLocked => "the screen is locked",
+        DenyReason::NotLoggedIn => "not logged in; run `pgate login`",
+        DenyReason::SshKeyUnavailable => "the SSH key is not available",
+        DenyReason::SshSession => "this SSH session may not use the key",
+        DenyReason::AgentSocketReplaced => "the SSH agent socket was replaced; restart Passgate",
         DenyReason::InternalError => "denied because of an internal error (see daemon log)",
     };
     err(ErrorCode::Denied, msg)
 }
 
-fn vault_err(e: &VaultError) -> Response {
+pub(crate) fn vault_err(e: &VaultError) -> Response {
     match e {
-        VaultError::NotFound(_) | VaultError::Ambiguous(_) => err(ErrorCode::NotFound, e.to_string()),
+        VaultError::NotFound(_) | VaultError::Trashed(_) | VaultError::Ambiguous(_) => {
+            err(ErrorCode::NotFound, e.to_string())
+        }
         VaultError::NotLoggedIn => err(ErrorCode::NotLoggedIn, e.to_string()),
         VaultError::Invalid(_) => err(ErrorCode::BadRequest, e.to_string()),
         VaultError::Locked | VaultError::Upstream(_) => {
@@ -60,6 +75,7 @@ fn policy_info(p: &Policy) -> PolicyInfo {
         allow_writes: p.allow_writes(),
         prompt_sound: p.prompt_sound(),
         prompt_sound_repeat_secs: p.prompt_sound_repeat().map_or(0, |d| d.as_secs()),
+        ssh_unlock_secs: p.ssh_unlock().as_secs(),
     }
 }
 
@@ -102,6 +118,7 @@ fn check_kind_fields(n: &NewItem) -> Result<(), Response> {
         ItemKind::Note | ItemKind::Custom if n.username.is_some() || n.url.is_some() || n.password.is_some() => {
             Err(err(ErrorCode::BadRequest, "a note or custom item takes no username, url or password"))
         }
+        ItemKind::SshKey => Err(err(ErrorCode::BadRequest, "use pgate ssh create")),
         _ => Ok(()),
     }
 }
@@ -109,7 +126,12 @@ fn check_kind_fields(n: &NewItem) -> Result<(), Response> {
 /// Maps a wire request to the domain operation.
 fn operation_for(req: &Request) -> Result<Operation, Response> {
     Ok(match req {
-        Request::Status | Request::PolicyShow => unreachable!("handled without approval"),
+        Request::Status | Request::PolicyShow | Request::SshLock => unreachable!("handled without approval"),
+        Request::SshCreate { .. }
+        | Request::SshImport { .. }
+        | Request::SshAdd { .. }
+        | Request::SshRemove { .. }
+        | Request::SshList => unreachable!("prepared by ssh::keys"),
         Request::Login => Operation::Login,
         Request::Logout => Operation::Logout,
         Request::ListVaults => Operation::ListVaults,
@@ -162,6 +184,7 @@ fn operation_for(req: &Request) -> Result<Operation, Response> {
             let valid = match change {
                 PolicyChange::GrantTtl(s) => Policy::default().with_grant_ttl(*s).map(drop),
                 PolicyChange::PromptSoundRepeat(s) => Policy::default().with_prompt_sound_repeat(*s).map(drop),
+                PolicyChange::SshUnlock(s) => Policy::default().with_ssh_unlock(*s).map(drop),
                 _ => Ok(()),
             };
             if let Err(e) = valid {
@@ -190,7 +213,7 @@ impl Daemon {
 
     /// Handles one request end to end.
     pub(crate) async fn dispatch(
-        &self,
+        self: &Arc<Self>,
         request: Request,
         identity: Result<ProcessIdentity, IdentifyError>,
         conn: &mut Conn,
@@ -208,10 +231,25 @@ impl Daemon {
                     .unwrap_or_default();
                 return Response::Policy(policy_info(&p));
             }
+            // Ending unlocks only takes access away, so it needs no approval.
+            Request::SshLock => {
+                self.end_all_unlocks().await;
+                return Response::Ok;
+            }
             _ => {}
         }
-        let op = match operation_for(&request) {
-            Ok(op) => op,
+        // Taken before the approval: a logout in between voids it.
+        let clears = self.offered.clears();
+        let work = match request {
+            Request::SshCreate { .. }
+            | Request::SshImport { .. }
+            | Request::SshAdd { .. }
+            | Request::SshRemove { .. }
+            | Request::SshList => self.prepare_ssh(request).await.map(|(op, job)| (op, Work::Ssh(job))),
+            other => operation_for(&other).map(|op| (op, Work::Item(other))),
+        };
+        let (op, work) = match work {
+            Ok(w) => w,
             Err(r) => return r,
         };
         let requester = match identity {
@@ -233,17 +271,22 @@ impl Daemon {
         };
         let req =
             AccessRequest { id: self.next_request_id(), requester, operation: op, received_at: self.c.clock.mono() };
-        match request {
-            Request::Login => self.login(&req, conn).await,
-            Request::Logout => self.logout(&req, conn).await,
+        match work {
+            Work::Item(Request::Login) => self.login(&req, conn).await,
+            Work::Item(Request::Logout) => self.logout(&req, conn).await,
             other => {
                 if !self.c.vault.status().await.is_ok_and(|s| s.logged_in) {
                     return err(ErrorCode::NotLoggedIn, "not logged in; run `pgate login`");
                 }
-                if let Err(reason) = self.authorize(&req, conn).await {
+                let limit_as = req.requester.requester_key();
+                if let Err(reason) = self.authorize(&req, Some(&mut *conn), &limit_as).await {
                     return denied(reason);
                 }
-                self.serve_request(other).await
+                match other {
+                    Work::Item(Request::Delete { reference }) => self.delete_item(reference, conn).await,
+                    Work::Item(request) => self.serve_request(request).await,
+                    Work::Ssh(job) => self.serve_ssh(job, clears, conn).await,
+                }
             }
         }
     }
@@ -301,14 +344,19 @@ impl Daemon {
             Request::Edit { reference, changes } => {
                 v.edit(&reference, changes).await.map_or_else(|e| vault_err(&e), |()| Response::Ok)
             }
-            Request::Delete { reference } => {
-                v.delete(&reference).await.map_or_else(|e| vault_err(&e), |()| Response::Ok)
-            }
             Request::PolicySet(change) => self.set_policy(change).await,
             Request::AuditTail { n } => self.audit_tail(n),
-            Request::Status | Request::PolicyShow | Request::Login | Request::Logout => {
-                err(ErrorCode::BadRequest, "unexpected request")
-            }
+            Request::Status
+            | Request::PolicyShow
+            | Request::Login
+            | Request::Logout
+            | Request::Delete { .. }
+            | Request::SshCreate { .. }
+            | Request::SshImport { .. }
+            | Request::SshAdd { .. }
+            | Request::SshRemove { .. }
+            | Request::SshList
+            | Request::SshLock => err(ErrorCode::BadRequest, "unexpected request"),
         }
     }
 
@@ -321,6 +369,7 @@ impl Daemon {
             PolicyChange::AllowWrites(b) => Ok(current.clone().with_allow_writes(b)),
             PolicyChange::PromptSound(s) => Ok(current.clone().with_prompt_sound(s)),
             PolicyChange::PromptSoundRepeat(s) => current.clone().with_prompt_sound_repeat(s),
+            PolicyChange::SshUnlock(s) => current.clone().with_ssh_unlock(s),
         };
         let next = match next {
             Ok(p) => p,
@@ -332,8 +381,9 @@ impl Daemon {
         }
         let mut st = self.state.lock().await;
         st.policy = Some(next.clone());
-        // Existing grants were created under the old policy.
+        // Existing grants and unlocks were created under the old policy.
         st.grants.clear();
+        st.ssh.end_all();
         Response::Policy(policy_info(&next))
     }
 
@@ -354,15 +404,18 @@ impl Daemon {
         let prompt = prompt_for(req);
         let enrolled = self.c.keys.is_enrolled();
         let mode = if enrolled { ApprovalMode::UnlockKey } else { ApprovalMode::ConfirmOnly };
-        if let Err(reason) = self.fresh_approval(req, &prompt, mode, conn).await {
+        let limit_as = req.requester.requester_key();
+        if let Err(reason) = self.fresh_approval(req, &prompt, mode, Some(&mut *conn), &limit_as).await {
             return denied(self.deny(req, reason).await);
         }
         if !enrolled {
-            let keys = Arc::clone(&self.c.keys);
-            match tokio::task::spawn_blocking(move || keys.enroll()).await {
+            let (keys, offered) = (Arc::clone(&self.c.keys), Arc::clone(&self.offered));
+            match tokio::task::spawn_blocking(move || offered.clear_with(|| keys.enroll())).await {
                 Ok(Ok(key)) => self.c.key_cell.set(key),
                 _ => return denied(self.deny(req, DenyReason::InternalError).await),
             }
+            // The keys that were offered under the old key are not any more.
+            self.end_all_unlocks().await;
             // A fresh key: nothing stored under the old one can be verified.
             self.audit.wipe();
             self.policy_store.wipe();
@@ -400,23 +453,28 @@ impl Daemon {
 
     async fn logout(&self, req: &AccessRequest, conn: &mut Conn) -> Response {
         let prompt = prompt_for(req);
+        let limit_as = req.requester.requester_key();
         let mut result = Err(DenyReason::InternalError);
         if self.c.keys.is_enrolled() {
-            result = self.fresh_approval(req, &prompt, ApprovalMode::UnlockKey, conn).await;
+            result = self.fresh_approval(req, &prompt, ApprovalMode::UnlockKey, Some(&mut *conn), &limit_as).await;
         }
         // A key that cannot be unwrapped any more (fingerprints changed,
         // corrupt file) must not lock the user out of logging out: a plain
         // biometric confirmation suffices because logout reveals nothing.
         if result == Err(DenyReason::InternalError) {
-            result = self.fresh_approval(req, &prompt, ApprovalMode::ConfirmOnly, conn).await;
+            result = self.fresh_approval(req, &prompt, ApprovalMode::ConfirmOnly, Some(conn), &limit_as).await;
         }
         if let Err(reason) = result {
             return denied(self.deny(req, reason).await);
         }
+        // Not after the remote logout, which may be slow or cut short: end the
+        // unlocks, and void what was approved earlier and is still going on.
+        self.offered.void_approvals();
+        self.end_all_unlocks().await;
         let remote = self.c.vault.logout().await;
         self.lock_now().await;
-        let keys = Arc::clone(&self.c.keys);
-        let destroyed = tokio::task::spawn_blocking(move || keys.destroy()).await;
+        let (keys, offered) = (Arc::clone(&self.c.keys), Arc::clone(&self.offered));
+        let destroyed = tokio::task::spawn_blocking(move || offered.clear_with(|| keys.destroy())).await;
         self.audit.wipe();
         self.policy_store.wipe();
         self.state.lock().await.policy = Some(strictest());

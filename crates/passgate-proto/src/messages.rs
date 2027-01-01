@@ -136,6 +136,42 @@ pub enum Request {
         /// Number of records.
         n: u32,
     },
+    /// Generate an SSH key in the daemon, store it as a new item and offer it.
+    SshCreate {
+        /// Vault selector.
+        vault: String,
+        /// Item title.
+        title: String,
+        /// Public key comment; the title when absent.
+        comment: Option<String>,
+    },
+    /// Store an existing private key as a new item and offer it.
+    SshImport {
+        /// Vault selector.
+        vault: String,
+        /// Item title.
+        title: String,
+        /// Public key comment; the key's own when absent.
+        comment: Option<String>,
+        /// The `OpenSSH` private key file.
+        private_key: SecretValue,
+        /// Its passphrase, if it is encrypted.
+        passphrase: Option<SecretValue>,
+    },
+    /// Offer the key of an existing SSH key item.
+    SshAdd {
+        /// Reference without field.
+        reference: ItemRef,
+    },
+    /// Stop offering a key; the item stays.
+    SshRemove {
+        /// Reference without field.
+        reference: ItemRef,
+    },
+    /// List the offered keys; approved like [`Request::ListItems`].
+    SshList,
+    /// Drop all SSH unlocks; needs no approval.
+    SshLock,
 }
 
 /// Kind of an interactive prompt during login.
@@ -246,6 +282,26 @@ pub struct PolicyInfo {
     pub prompt_sound: Option<SystemSound>,
     /// Prompt sound repeat interval in seconds; 0 plays it once.
     pub prompt_sound_repeat_secs: u64,
+    /// SSH unlock time in seconds; 0 asks for every signature.
+    pub ssh_unlock_secs: u64,
+}
+
+/// An offered SSH key. Holds nothing secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SshKeyInfo {
+    /// Item title.
+    pub title: String,
+    /// Vault name.
+    pub vault: String,
+    /// SSH name of the key type.
+    pub algorithm: String,
+    /// `SHA256:...`, as `ssh-keygen -l` prints it.
+    pub fingerprint: String,
+    /// The `authorized_keys` line.
+    pub public_key: String,
+    /// Whether the asking tab has unlocked this key.
+    pub unlocked_here: bool,
 }
 
 /// Stable error codes; `pgate` maps them to exit codes.
@@ -290,6 +346,10 @@ pub enum Response {
         /// Upstream item id.
         id: String,
     },
+    /// The key that is now offered (`ssh create`, `import`, `add`).
+    SshKey(Box<SshKeyInfo>),
+    /// The offered keys (`ssh list`).
+    SshKeys(Vec<SshKeyInfo>),
     /// Error.
     Error {
         /// Code.

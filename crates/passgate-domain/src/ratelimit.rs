@@ -27,6 +27,13 @@ impl Default for CancellationLimiter {
 }
 
 impl CancellationLimiter {
+    /// The limit for all SSH signing prompts together: 10 within 300 s block
+    /// them for 300 s. Every `ssh` is a new process, and a new tab costs
+    /// nothing, so a limit per tab alone could be avoided.
+    pub fn for_all_ssh_prompts() -> Self {
+        Self::new(10, Duration::from_mins(5), Duration::from_mins(5))
+    }
+
     /// `max_cancellations` within `window` block the requester for `block_for`.
     pub fn new(max_cancellations: usize, window: Duration, block_for: Duration) -> Self {
         Self { max_cancellations, window, block_for, cancels: BTreeMap::new(), blocked_until: BTreeMap::new() }

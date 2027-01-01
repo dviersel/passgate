@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+use std::os::fd::AsFd;
+use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
 use passgate_backend_api::conformance::{self, Harness, UserAction};
+use passgate_backend_api::{ClientIdentity, IdentifyError, PeerIdentifier, PeerInfo, SessionMonitor, SessionState};
+use passgate_domain::Tab;
 
 use super::*;
 
@@ -53,4 +57,60 @@ fn control_file_and_default_deny() {
     assert_eq!(b.confirm(&p, &PromptCancel::default()), Err(passgate_backend_api::ApprovalError::Timeout));
     assert!(std::fs::read_to_string(d.path().join(PROMPT_LOG_FILE)).unwrap().contains("t\n---"));
     assert!(!b.is_production());
+}
+
+fn own_peer(socket: &UnixStream) -> PeerInfo<'_> {
+    PeerInfo {
+        fd: socket.as_fd(),
+        pid: i32::try_from(std::process::id()).ok(),
+        uid: rustix::process::getuid().as_raw(),
+    }
+}
+
+#[test]
+fn system_identifier_reports_the_client_itself_without_a_tab() {
+    let (a, _b) = UnixStream::pair().unwrap();
+    let id = FakePeerIdentifier::system().identify_client(&own_peer(&a)).unwrap();
+    assert_eq!(id.process.pid, std::process::id());
+    assert_eq!(id.process.ancestors[0].pid, std::os::unix::process::parent_id());
+    assert_eq!(id.tab, None);
+}
+
+#[test]
+fn inv11_client_needs_its_own_script_and_the_right_user() {
+    let (a, _b) = UnixStream::pair().unwrap();
+    let peer = own_peer(&a);
+    let process = FakePeerIdentifier::system().identify(&peer).unwrap();
+    let expected = ClientIdentity { process: process.clone(), tab: None, program: Some("claude".into()) };
+
+    let without = FakePeerIdentifier::scripted(move |_| Ok(process.clone()));
+    assert!(matches!(without.identify_client(&peer), Err(IdentifyError::Other(_))));
+
+    let reply = expected.clone();
+    let with = without.scripted_client(move |_| Ok(reply.clone()));
+    assert_eq!(with.identify_client(&peer), Ok(expected));
+    let stranger = PeerInfo { uid: peer.uid.wrapping_add(1), ..peer };
+    assert_eq!(with.identify_client(&stranger), Err(IdentifyError::WrongUser));
+}
+
+#[test]
+fn fake_session_follows_its_script() {
+    let session = FakeSession::default();
+    let tab = |device| Tab::Terminal { device, leader_pid: 1, leader_version: 1 };
+    let state = |locked, secs| Some(SessionState { locked, slept: Duration::from_secs(secs) });
+    assert_eq!(session.state(), state(false, 0));
+
+    let script = session.clone();
+    script.set_locked(true);
+    script.sleep(Duration::from_secs(5));
+    script.sleep(Duration::from_secs(2));
+    assert_eq!(session.state(), state(true, 7), "clones share their state and sleep adds up");
+    script.set_unknown();
+    assert_eq!(session.state(), None);
+    script.set_locked(false);
+    assert_eq!(session.state(), state(false, 7));
+
+    script.kill_tab(tab(1));
+    assert!(!session.tab_alive(&tab(1)));
+    assert!(session.tab_alive(&tab(2)));
 }

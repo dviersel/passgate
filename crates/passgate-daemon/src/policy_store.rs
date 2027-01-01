@@ -51,9 +51,9 @@ pub enum Loaded {
     RolledBack,
 }
 
-/// The strictest policy: no grants, no run/inject, no writes.
+/// The strictest policy: no grants, no run/inject, no writes, no SSH unlock.
 pub fn strictest() -> Policy {
-    Policy::new(0, false, false).expect("0 is in range")
+    Policy::new(0, false, false).and_then(|p| p.with_ssh_unlock(0)).expect("0 is in range")
 }
 
 /// Policy storage.
@@ -157,6 +157,11 @@ mod tests {
 
     fn load(s: &PolicyStore, b: &FakeBackend, k: &LocalKey) -> Loaded {
         s.load(k, b.policy_generation().unwrap())
+    }
+
+    #[test]
+    fn inv10_strictest_has_no_ssh_unlock() {
+        assert!(strictest().ssh_unlock().is_zero());
     }
 
     #[test]

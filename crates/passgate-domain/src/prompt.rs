@@ -23,9 +23,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{CodeSignature, ELIDED_PID, ProcessIdentity};
-use crate::operation::{AccessRequest, Operation, PolicyChange};
+use crate::operation::{AccessRequest, ItemKind, Operation, PolicyChange};
 use crate::refs::ItemRef;
-use crate::sanitize::{escape_name, truncate_chars, truncate_chars_middle};
+use crate::sanitize::{escape_for_display, escape_name, truncate_chars, truncate_chars_middle};
+use crate::ssh::{SshUse, Tab};
 
 /// Maximum characters per line.
 pub const MAX_LINE_CHARS: usize = 120;
@@ -35,6 +36,8 @@ pub const MAX_ITEM_LINES: usize = 5;
 pub const MAX_PROMPT_CHARS: usize = 1000;
 /// Maximum ancestors shown on the chain line.
 pub const MAX_CHAIN_SHOWN: usize = 3;
+/// Maximum names on the chain line of an SSH signature, if they fit.
+pub const MAX_SSH_CHAIN_SHOWN: usize = 5;
 
 /// Marker of the requester line (signed requester).
 pub const REQUESTER_MARK: &str = "⌨";
@@ -137,6 +140,60 @@ fn item_lines<'a>(refs: impl ExactSizeIterator<Item = &'a ItemRef>, budget: usiz
     out
 }
 
+/// `Use SSH key "github" (Work) to log in as git`. The user name or namespace
+/// comes last and gets what is left of the line, so the closing quote stays.
+fn ssh_sign_title(title: &str, vault: &str, usage: &SshUse) -> String {
+    let head = format!("Use SSH key \"{}\" ({})", name(title), name(vault));
+    let (before, text, after) = match usage {
+        SshUse::Login { user } => (" to log in as ", user.as_str(), ""),
+        SshUse::GitSignature => (" to sign a git commit or tag", "", ""),
+        SshUse::OtherSignature { namespace } => (" to sign data for \"", namespace.as_str(), "\""),
+    };
+    let used = head.chars().count() + before.chars().count() + after.chars().count();
+    let room = MAX_LINE_CHARS.saturating_sub(used).min(NAME_MAX);
+    format!("{head}{before}{}{after}", truncate_chars(&escape_name(text), room))
+}
+
+/// `90 s`, `90 min` or `8 h`: the largest unit that states it exactly.
+fn duration_words(secs: u64) -> String {
+    if secs.is_multiple_of(3600) {
+        format!("{} h", secs / 3600)
+    } else if secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// `IntelliJ IDEA · 2ZEFAR8TH3 · com.jetbrains.intellij`,
+/// `Xcode · Apple · com.apple.dt.Xcode` or `X · UNSIGNED`.
+///
+/// The name is that of the bundle's folder, which anyone can choose, and the
+/// developer chooses the signing id. So the part nobody can choose comes
+/// right after the name. `·` separates the parts; [`escape_name`] escapes it
+/// in each of them, with the letters it lists as drawing like it (not every
+/// possible look-alike). Each part has its own budget, so a long one cannot push the others, or the duration, out of the
+/// line.
+fn app_place(app: &str, signature: &CodeSignature) -> String {
+    let (signer, id) = signature.signer_and_id();
+    let signer = truncate_chars(&escape_name(signer), TEAM_MAX);
+    let id = id.map_or_else(String::new, |id| format!(" · {}", truncate_chars(&escape_name(id), SIGNER_MAX)));
+    format!("{} · {signer}{id}", name(app))
+}
+
+/// `In this tab for up to 8 h`, with [`app_place`] for an application;
+/// `None` when no unlock follows this approval.
+fn unlock_line(usage: &SshUse, tab: Option<&Tab>, unlock_secs: u64) -> Option<String> {
+    let place = match tab? {
+        Tab::Terminal { .. } => "this tab".to_owned(),
+        Tab::App { name: app, signature, .. } => format!("{} ·", app_place(app, signature)),
+    };
+    (unlock_secs > 0 && usage.may_unlock())
+        .then(|| line(&format!("In {place} for up to {}", duration_words(unlock_secs))))
+}
+
+const OFFERED_LINE: &str = "It will be offered to ssh and git";
+
 /// Title; for a single target the item is named in the title itself.
 fn title_for(op: &Operation) -> String {
     let single = |targets: &std::collections::BTreeSet<ItemRef>| {
@@ -162,6 +219,12 @@ fn title_for(op: &Operation) -> String {
             secrets(targets.len()),
             truncate_chars_middle(&escape_name(output), PATH_MAX)
         ),
+        Operation::Create { vault, kind: ItemKind::SshKey, title, .. } => {
+            format!("Create SSH key \"{}\" ({})", name(title), name(vault))
+        }
+        Operation::ImportSshKey { vault, title, .. } => {
+            format!("Import SSH key \"{}\" ({})", name(title), name(vault))
+        }
         Operation::Create { vault, kind, title, .. } => {
             format!("Create {} item \"{}\" ({})", kind.as_str(), name(title), name(vault))
         }
@@ -177,8 +240,13 @@ fn title_for(op: &Operation) -> String {
             PolicyChange::PromptSound(None) => "Turn off prompt sound".to_owned(),
             PolicyChange::PromptSoundRepeat(0) => "Play prompt sound once".to_owned(),
             PolicyChange::PromptSoundRepeat(s) => format!("Repeat prompt sound every {s} seconds"),
+            PolicyChange::SshUnlock(s) => format!("Change SSH unlock time to {s} seconds"),
         },
         Operation::ReadAudit => "Read the Passgate audit log".to_owned(),
+        Operation::OfferSshKey { target } => format!("Offer SSH key {} to ssh and git", item_ref(target)),
+        Operation::WithdrawSshKey { target } => format!("Stop offering SSH key {}", item_ref(target)),
+        Operation::ListSshKeys => "List your SSH keys".to_owned(),
+        Operation::SshSign { title, vault, usage, .. } => ssh_sign_title(title, vault, usage),
     };
     line(&t)
 }
@@ -222,14 +290,11 @@ fn requester_line(who: &ProcessIdentity) -> String {
     line(&l)
 }
 
-/// `↳ herdr-core ← Terminal`: the ancestors (requester excluded), with
-/// repeated adjacent names collapsed and `launchd` (pid 1) dropped. A longer
-/// chain shows its nearest name and its [`MAX_CHAIN_SHOWN`]` - 1` farthest
-/// names, which hold the real origin, with `…` for the middle:
-/// `↳ sh ← … ← claude ← Terminal`. `None` when nothing is left.
-fn chain_line(who: &ProcessIdentity) -> Option<String> {
-    // `None` marks ancestors that were left out. Real names cannot read `…`:
-    // it is escaped.
+/// The ancestor names (requester excluded), nearest first, with repeated
+/// adjacent names collapsed and `launchd` (pid 1) dropped. `None` marks
+/// ancestors that were left out; real names cannot read `…`: it is escaped.
+/// Empty when there is no name at all.
+fn chain_names(who: &ProcessIdentity) -> Vec<Option<&str>> {
     let mut names: Vec<Option<&str>> = Vec::new();
     for a in who.ancestors.iter().filter(|a| a.pid != 1) {
         let n = (a.pid != ELIDED_PID).then_some(a.name.as_str());
@@ -238,6 +303,24 @@ fn chain_line(who: &ProcessIdentity) -> Option<String> {
         }
     }
     if names.iter().all(Option::is_none) {
+        names.clear();
+    }
+    names
+}
+
+/// `↳ a ← … ← b`, not yet capped to the line length.
+fn render_chain(names: &[Option<&str>]) -> String {
+    let shown: Vec<String> = names.iter().map(|n| n.map_or_else(|| "…".to_owned(), name)).collect();
+    format!("{CHAIN_MARK} {}", shown.join(" ← "))
+}
+
+/// `↳ herdr-core ← Terminal`. A chain longer than [`MAX_CHAIN_SHOWN`] shows
+/// its nearest name and its [`MAX_CHAIN_SHOWN`]` - 1` farthest names, which
+/// hold the real origin, with `…` for the middle:
+/// `↳ sh ← … ← claude ← Terminal`. `None` when nothing is left.
+fn chain_line(who: &ProcessIdentity) -> Option<String> {
+    let mut names = chain_names(who);
+    if names.is_empty() {
         return None;
     }
     if names.len() > MAX_CHAIN_SHOWN {
@@ -247,8 +330,49 @@ fn chain_line(who: &ProcessIdentity) -> Option<String> {
         names.extend(far);
         names.dedup_by(|a, b| a.is_none() && b.is_none());
     }
-    let shown: Vec<String> = names.iter().map(|n| n.map_or_else(|| "…".to_owned(), name)).collect();
-    Some(line(&format!("{CHAIN_MARK} {}", shown.join(" ← "))))
+    Some(line(&render_chain(&names)))
+}
+
+/// The chain line of an SSH signature, which always shows `program`, the
+/// program behind the request (INV-6): the whole chain if it has at most
+/// [`MAX_SSH_CHAIN_SHOWN`] names and fits, otherwise the nearest name, the
+/// program and the farthest, with `…` for gaps. Three names of the maximum
+/// length fit in one line, so the program is never cut off.
+fn ssh_chain_line(who: &ProcessIdentity, program: Option<&str>) -> Option<String> {
+    let names = chain_names(who);
+    let at = program.and_then(|p| names.iter().position(|n| n.is_some_and(|n| n.trim_start_matches('-') == p)));
+    // A program that the requester line already names needs no place here.
+    let missing = program.filter(|p| at.is_none() && *p != who.name());
+    if missing.is_none() && names.len() <= MAX_SSH_CHAIN_SHOWN {
+        let all = render_chain(&names);
+        if all.chars().count() <= MAX_LINE_CHARS {
+            return (!names.is_empty()).then_some(all);
+        }
+    }
+    let last = names.len().saturating_sub(1);
+    let mut picked: Vec<usize> = [Some(0), at, Some(last)].into_iter().flatten().filter(|i| *i < names.len()).collect();
+    picked.sort_unstable();
+    picked.dedup();
+    let mut shown = Vec::new();
+    let mut next = 0;
+    for i in picked {
+        if i > next {
+            shown.push(None);
+        }
+        shown.push(names[i]);
+        next = i + 1;
+    }
+    // Left out by the backend, so it was between the two ends.
+    if let Some(p) = missing {
+        let end = if names.len() > 1 { shown.pop() } else { None };
+        shown.retain(Option::is_some);
+        shown.extend([None, Some(p)]);
+        if let Some(end) = end {
+            shown.extend([None, end]);
+        }
+    }
+    shown.dedup_by(|a, b| a.is_none() && b.is_none());
+    (!shown.is_empty()).then(|| line(&render_chain(&shown)))
 }
 
 /// Builds the prompt for a request. Pure and deterministic.
@@ -260,7 +384,11 @@ fn chain_line(who: &ProcessIdentity) -> Option<String> {
 pub fn prompt_for(req: &AccessRequest) -> ApprovalPrompt {
     let who = &req.requester;
     let title = title_for(&req.operation);
-    let tail: Vec<String> = std::iter::once(requester_line(who)).chain(chain_line(who)).collect();
+    let chain = match &req.operation {
+        Operation::SshSign { program, .. } => ssh_chain_line(who, program.as_deref()),
+        _ => chain_line(who),
+    };
+    let tail: Vec<String> = std::iter::once(requester_line(who)).chain(chain).collect();
     let fixed: usize = title.chars().count() + tail.iter().map(|l| l.chars().count() + 1).sum::<usize>();
     let mut body = Vec::new();
     match &req.operation {
@@ -275,9 +403,18 @@ pub fn prompt_for(req: &AccessRequest) -> ApprovalPrompt {
             let names = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
             body.push(line(&format!("Fields changed (values hidden): {names}")));
         }
+        Operation::Create { kind: ItemKind::SshKey, .. } => body.push(OFFERED_LINE.to_owned()),
+        Operation::ImportSshKey { fingerprint, .. } => {
+            // Whole: it is what tells the key apart.
+            body.push(line(&escape_for_display(&fingerprint.0)));
+            body.push(OFFERED_LINE.to_owned());
+        }
         Operation::Create { fields, .. } if !fields.is_empty() => {
             let names: Vec<_> = fields.iter().map(|f| name(f)).collect();
             body.push(field_list_line("Fields (values hidden): ", &names));
+        }
+        Operation::SshSign { usage, tab, unlock_secs, .. } => {
+            body.extend(unlock_line(usage, tab.as_ref(), *unlock_secs));
         }
         _ => {}
     }

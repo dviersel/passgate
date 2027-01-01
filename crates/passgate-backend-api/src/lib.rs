@@ -9,6 +9,8 @@
 //!   unwrapped after a biometric confirmation (INV-2, INV-3).
 //! * [`peer::PeerIdentifier`] (daemon side) and [`peer::DaemonVerifier`]
 //!   (CLI side): identify the requester (D10) and verify the daemon (INV-8).
+//! * [`session::SessionMonitor`]: notice a locked screen, a sleep or a closed
+//!   tab, which end SSH unlocks (INV-4).
 //! * [`vault::VaultPort`]: Proton Pass operations.
 //!
 //! Backends are selected at compile time; there is no dynamic loading. A
@@ -19,10 +21,12 @@ pub mod cancel;
 pub mod conformance;
 pub mod key;
 pub mod peer;
+pub mod session;
 pub mod vault;
 
 pub use approval::{ApprovalBackend, ApprovalError};
 pub use cancel::PromptCancel;
 pub use key::{KeyCell, KeyError, KeyGuard, LocalKey};
-pub use peer::{DaemonVerifier, IdentifyError, PeerIdentifier, PeerInfo, VerifyError};
+pub use peer::{ClientIdentity, DaemonVerifier, IdentifyError, PeerIdentifier, PeerInfo, VerifyError};
+pub use session::{SessionMonitor, SessionState};
 pub use vault::{Item, LoginUi, NewItemSpec, VaultError, VaultPort, VaultStatus};

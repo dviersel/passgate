@@ -11,8 +11,8 @@
 #[cfg(feature = "experimental")]
 mod skeleton {
     use passgate_backend_api::{
-        ApprovalBackend, ApprovalError, DaemonVerifier, IdentifyError, KeyError, KeyGuard, LocalKey, PeerIdentifier,
-        PeerInfo, PromptCancel, VerifyError,
+        ApprovalBackend, ApprovalError, ClientIdentity, DaemonVerifier, IdentifyError, KeyError, KeyGuard, LocalKey,
+        PeerIdentifier, PeerInfo, PromptCancel, VerifyError,
     };
     use passgate_domain::{ApprovalPrompt, ProcessIdentity};
 
@@ -56,11 +56,21 @@ mod skeleton {
         fn set_policy_generation(&self, _generation: u64) -> Result<(), KeyError> {
             Err(KeyError::Backend("not implemented".into()))
         }
+        fn offered_ssh_keys(&self) -> Result<Option<Vec<u8>>, KeyError> {
+            // TODO: next to the policy generation.
+            Err(KeyError::Backend("not implemented".into()))
+        }
+        fn set_offered_ssh_keys(&self, _data: &[u8]) -> Result<(), KeyError> {
+            Err(KeyError::Backend("not implemented".into()))
+        }
     }
 
     impl PeerIdentifier for LinuxBackend {
         fn identify(&self, _peer: &PeerInfo<'_>) -> Result<ProcessIdentity, IdentifyError> {
             // TODO: SO_PEERCRED + pidfd, /proc/<pid>/stat start time against pid reuse.
+            Err(IdentifyError::Other("not implemented".into()))
+        }
+        fn identify_client(&self, _peer: &PeerInfo<'_>) -> Result<ClientIdentity, IdentifyError> {
             Err(IdentifyError::Other("not implemented".into()))
         }
     }

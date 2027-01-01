@@ -9,10 +9,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::sanitize::escape_for_display;
+use crate::sanitize::{escape_for_display, quoted};
 
 /// Code-signing status of an executable.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CodeSignature {
     /// An Apple platform binary. Only a platform backend may produce this,
     /// after the code satisfied the `anchor apple` requirement.
@@ -32,13 +32,27 @@ pub enum CodeSignature {
     Unsigned,
 }
 
+impl CodeSignature {
+    /// Who vouches for the code, then its signing id. The first part is the
+    /// one nobody can choose: the team id, `Apple` or `UNSIGNED` (also for a
+    /// malformed signature without a team). The signing id is untrusted text
+    /// chosen by the developer. Neither is escaped.
+    pub(crate) fn signer_and_id(&self) -> (&str, Option<&str>) {
+        match self {
+            Self::Apple { signing_id } => ("Apple", Some(signing_id)),
+            Self::Signed { team_id, signing_id } if !team_id.is_empty() => (team_id, Some(signing_id)),
+            Self::Signed { .. } | Self::Unsigned => ("UNSIGNED", None),
+        }
+    }
+}
+
 impl fmt::Display for CodeSignature {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Apple { signing_id } => write!(f, "signed by Apple: {}", escape_for_display(signing_id)),
+            Self::Apple { signing_id } => write!(f, "signed by Apple: {}", quoted(signing_id)),
             Self::Signed { team_id, .. } if team_id.is_empty() => f.write_str("unsigned (no team id)"),
             Self::Signed { team_id, signing_id } => {
-                write!(f, "signed {} ({})", escape_for_display(signing_id), escape_for_display(team_id))
+                write!(f, "signed {} ({})", quoted(signing_id), escape_for_display(team_id))
             }
             Self::Unsigned => f.write_str("unsigned"),
         }
@@ -121,16 +135,16 @@ impl ProcessIdentity {
             .map_or_else(|| self.executable.display().to_string(), |n| n.to_string_lossy().into_owned())
     }
 
-    /// Chain such as `bash <- claude <- zsh <- Terminal`, starting with the
-    /// requester itself.
+    /// Chain such as `"bash" <- "claude" <- "zsh" <- "Terminal"`, starting
+    /// with the requester itself.
     pub fn chain(&self) -> String {
         std::iter::once(self.name())
-            .map(|n| escape_for_display(&n))
+            .map(|n| quoted(&n))
             .chain(
                 self.ancestors
                     .iter()
                     .take(MAX_ANCESTORS)
-                    .map(|a| if a.pid == ELIDED_PID { "…".to_owned() } else { escape_for_display(&a.name) }),
+                    .map(|a| if a.pid == ELIDED_PID { "…".to_owned() } else { quoted(&a.name) }),
             )
             .collect::<Vec<_>>()
             .join(" <- ")
@@ -157,14 +171,14 @@ mod tests {
 
     #[test]
     fn chain_lists_requester_first() {
-        assert_eq!(id().chain(), "bash <- claude <- zsh <- Terminal");
+        assert_eq!(id().chain(), r#""bash" <- "claude" <- "zsh" <- "Terminal""#);
     }
 
     #[test]
     fn signature_display() {
-        assert_eq!(id().code_signature.to_string(), "signed by Apple: com.apple.bash");
+        assert_eq!(id().code_signature.to_string(), r#"signed by Apple: "com.apple.bash""#);
         let s = CodeSignature::Signed { team_id: "ABCDE12345".into(), signing_id: "com.x".into() };
-        assert_eq!(s.to_string(), "signed com.x (ABCDE12345)");
+        assert_eq!(s.to_string(), r#"signed "com.x" (ABCDE12345)"#);
         assert_eq!(CodeSignature::Unsigned.to_string(), "unsigned");
     }
 

@@ -9,6 +9,7 @@ use crate::grants::Scope;
 use crate::identity::ProcessIdentity;
 use crate::refs::ItemRef;
 use crate::sound::SystemSound;
+use crate::ssh::{KeyFingerprint, SshUse, Tab};
 use crate::time::Timestamp;
 
 /// Unique id of one request; an approval is bound to exactly one (INV-5).
@@ -24,6 +25,8 @@ pub enum ItemKind {
     Note,
     /// Custom item: free-form named fields (e.g. an imported `.env` file).
     Custom,
+    /// SSH key pair; created only by `pgate ssh create`.
+    SshKey,
 }
 
 impl ItemKind {
@@ -33,6 +36,7 @@ impl ItemKind {
             Self::Login => "login",
             Self::Note => "note",
             Self::Custom => "custom",
+            Self::SshKey => "ssh key",
         }
     }
 }
@@ -58,6 +62,8 @@ pub enum PolicyChange {
     PromptSound(Option<SystemSound>),
     /// Repeat interval of the prompt sound in seconds; zero plays it once.
     PromptSoundRepeat(u64),
+    /// New SSH unlock time in seconds; zero prompts for every signature.
+    SshUnlock(u64),
 }
 
 /// Everything a client may ask the daemon to do (besides `status`).
@@ -124,6 +130,48 @@ pub enum Operation {
     },
     /// Read the audit log (reveals item titles).
     ReadAudit,
+    /// Store a private key brought from outside as a new item and offer it.
+    /// Apart from [`Operation::Create`], so that the user is not led to think
+    /// the key is a new one (INV-6).
+    ImportSshKey {
+        /// Vault of the new item.
+        vault: String,
+        /// Title of the new item.
+        title: String,
+        /// Fingerprint of the key.
+        fingerprint: KeyFingerprint,
+    },
+    /// Offer an SSH key to ssh and git through the agent.
+    OfferSshKey {
+        /// The key item (reference without field).
+        target: ItemRef,
+    },
+    /// Stop offering an SSH key.
+    WithdrawSshKey {
+        /// The key item (reference without field).
+        target: ItemRef,
+    },
+    /// List SSH keys (reveals item titles).
+    ListSshKeys,
+    /// Sign with an SSH key, asked through the agent.
+    SshSign {
+        /// Title of the key item.
+        title: String,
+        /// Vault of the key item.
+        vault: String,
+        /// Fingerprint of the key.
+        fingerprint: KeyFingerprint,
+        /// What the signature is for.
+        usage: SshUse,
+        /// The tab asking; `None` when there is none.
+        tab: Option<Tab>,
+        /// Unlock time the prompt promises; zero when no unlock will follow.
+        unlock_secs: u64,
+        /// The program behind the request: [`crate::ssh::program_behind`] over
+        /// the client and its full ancestor chain, without pid 1, computed
+        /// before the chain is shortened for display.
+        program: Option<String>,
+    },
 }
 
 /// Coarse class of an operation, used for grant matching (INV-4).
@@ -137,24 +185,33 @@ pub enum OperationKind {
     Write,
     /// Login, logout, policy and audit. Never covered by a grant.
     Admin,
+    /// Signing with an SSH key. Never covered by a grant.
+    Sign,
 }
 
 impl Operation {
     /// The kind used for grant matching.
     pub fn kind(&self) -> OperationKind {
         match self {
-            Self::ListVaults | Self::ListItems { .. } => OperationKind::List,
+            Self::ListVaults | Self::ListItems { .. } | Self::ListSshKeys => OperationKind::List,
             Self::Read { .. } | Self::Run { .. } | Self::Inject { .. } => OperationKind::Read,
-            Self::Create { .. } | Self::Edit { .. } | Self::Delete { .. } => OperationKind::Write,
+            Self::Create { .. }
+            | Self::Edit { .. }
+            | Self::Delete { .. }
+            | Self::ImportSshKey { .. }
+            | Self::OfferSshKey { .. }
+            | Self::WithdrawSshKey { .. } => OperationKind::Write,
             Self::Login | Self::Logout | Self::ChangePolicy { .. } | Self::ReadAudit => OperationKind::Admin,
+            Self::SshSign { .. } => OperationKind::Sign,
         }
     }
 
-    /// The scopes this operation touches. Empty for writes and admin
-    /// operations, which can never be served from a grant.
+    /// The scopes this operation touches. Empty for writes, admin operations
+    /// and signatures, which can never be served from a grant.
     pub fn scopes(&self) -> BTreeSet<Scope> {
         match self {
             Self::ListVaults => BTreeSet::from([Scope::VaultList]),
+            Self::ListSshKeys => BTreeSet::from([Scope::SshKeyList]),
             Self::ListItems { vault } => BTreeSet::from([Scope::ItemList { vault: vault.clone() }]),
             Self::Read { targets } | Self::Run { targets, .. } | Self::Inject { targets, .. } => {
                 targets.iter().cloned().map(Scope::Item).collect()
@@ -178,6 +235,11 @@ impl Operation {
             Self::Logout => "log out and wipe local data",
             Self::ChangePolicy { .. } => "change the security policy",
             Self::ReadAudit => "read the audit log",
+            Self::ImportSshKey { .. } => "import ssh key",
+            Self::OfferSshKey { .. } => "offer ssh key",
+            Self::WithdrawSshKey { .. } => "stop offering ssh key",
+            Self::ListSshKeys => "list ssh keys",
+            Self::SshSign { .. } => "use ssh key",
         }
     }
 }
@@ -187,7 +249,7 @@ impl Operation {
 /// serves another command, an `inject` grant never another output file.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum GrantClass {
-    /// Listing vaults or items.
+    /// Listing vaults, items or SSH keys.
     List,
     /// `get` / `item view`.
     Read,
@@ -198,11 +260,11 @@ pub enum GrantClass {
 }
 
 impl Operation {
-    /// The grant class, or `None` for writes and admin operations, which can
-    /// never be covered by a grant (INV-4).
+    /// The grant class, or `None` for writes, admin operations and
+    /// signatures, which can never be covered by a grant (INV-4).
     pub fn grant_class(&self) -> Option<GrantClass> {
         match self {
-            Self::ListVaults | Self::ListItems { .. } => Some(GrantClass::List),
+            Self::ListVaults | Self::ListItems { .. } | Self::ListSshKeys => Some(GrantClass::List),
             Self::Read { .. } => Some(GrantClass::Read),
             Self::Run { command, .. } => Some(GrantClass::Run(command.clone())),
             Self::Inject { output, .. } => Some(GrantClass::Inject(output.clone())),
@@ -247,6 +309,10 @@ mod tests {
             OperationKind::Write
         );
         assert_eq!(Operation::Delete { target: r("pass://a/b") }.kind(), OperationKind::Write);
+        let fingerprint = KeyFingerprint("SHA256:abc".into());
+        let import = Operation::ImportSshKey { vault: "v".into(), title: "t".into(), fingerprint };
+        assert_eq!((import.kind(), import.grant_class()), (OperationKind::Write, None));
+        assert!(import.scopes().is_empty());
         for op in [
             Operation::Login,
             Operation::Logout,
