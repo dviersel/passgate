@@ -3514,7 +3514,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-backend-api"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "passgate-domain",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-backend-fake"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "passgate-backend-api",
@@ -3540,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-backend-linux"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "passgate-backend-api",
  "passgate-domain",
@@ -3548,7 +3548,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-backend-macos"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "block2",
  "libc",
@@ -3566,7 +3566,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -3592,7 +3592,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-daemon"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3623,7 +3623,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "insta",
  "proptest",
@@ -3634,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-proto"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ciborium",
  "passgate-domain",
@@ -3647,7 +3647,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-proton"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3669,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-ssh"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "rand 0.8.8",
  "signature 3.0.0",
@@ -3681,7 +3681,7 @@ dependencies = [
 
 [[package]]
 name = "passgate-testkit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "passgate-backend-api",
