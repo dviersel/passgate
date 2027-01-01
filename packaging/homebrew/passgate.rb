@@ -1,8 +1,8 @@
 # Homebrew cask for the dviersel/homebrew-tap tap (Casks/passgate.rb there).
 # After a release, update version and sha256 (release.sh prints the sha256).
 cask "passgate" do
-  version "0.4.0"
-  sha256 "ac32771af233b8f2dce40cbc3ce423e5cdb4dd84f60da493868dcc6bc1b73add"
+  version "0.5.0"
+  sha256 "c2f6eddfc50ca3b32c9a357d7a09234ec8094dd30da6a0d6837c14564b377b49"
 
   url "https://github.com/dviersel/passgate/releases/download/v#{version}/Passgate-#{version}.zip"
   name "Passgate"
