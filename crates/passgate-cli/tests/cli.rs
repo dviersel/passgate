@@ -234,6 +234,40 @@ fn run_injects_env_with_one_approval() {
     assert_no_canary("stderr", &String::from_utf8_lossy(&out.stderr));
 }
 
+/// direnv exports the references of `.env`; an env file given to `run` must
+/// still win, and the overridden references must not be asked for.
+#[test]
+fn run_env_file_literal_overrides_inherited_reference() {
+    let e = Env::start();
+    e.user("deny");
+    let envf = e.env_file("KEY=local\n");
+    e.pgate()
+        .env("KEY", "pass://Test/Github/password")
+        .args(["run", "--env-file"])
+        .arg(&envf)
+        .args(["--", "/bin/sh", "-c", "echo \"$KEY\""])
+        .assert()
+        .success()
+        .stdout("local\n");
+}
+
+#[test]
+fn run_resolves_only_the_last_reference_for_a_name() {
+    let e = Env::start();
+    e.user("approve");
+    let envf = e.env_file("KEY=pass://Work/AWS/password\n");
+    e.pgate()
+        .env("KEY", "pass://Test/Github/password")
+        .args(["run", "--env-file"])
+        .arg(&envf)
+        .args(["--", "/bin/sh", "-c", "echo \"$KEY\""])
+        .assert()
+        .success()
+        .stdout(format!("{AWS_SECRET}\n"));
+    let prompts = std::fs::read_to_string(e.path("fake/fake-prompts.log")).unwrap();
+    assert!(prompts.contains("\"AWS\"") && !prompts.contains("\"Github\""), "{prompts}");
+}
+
 #[test]
 fn inject_writes_0600_and_refuses_overwrite() {
     let e = Env::start();
