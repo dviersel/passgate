@@ -106,6 +106,25 @@ pgate env import .env.local --vault Work [--title "myapp .env.local"] [--type cu
 
 It refuses before the prompt when there is no terminal (an agent cannot run it), when `pgate run` could not load the file, when the backup already exists, or when the file is in a git work tree and the backup would not be ignored (add `*.pgate-backup` to `.gitignore`). It also refuses when the vault already has an item with that title. Lines that are already `pass://` references, empty values and values another loader might read differently (inline `#` comments, `$VAR` expansion, backslash escapes) are never moved. Delete the backup once `pgate run --env-file <file> -- …` works.
 
+### Using direnv
+
+No plugin is needed. [direnv](https://direnv.net) exports the `pass://` references of a project as plain text, and `pgate run` resolves the references it finds in its environment:
+
+```sh
+# .envrc (or set `load_dotenv = true` in direnv.toml to load .env without one)
+dotenv
+```
+
+```sh
+direnv allow
+pgate run -- npm run dev     # one Touch ID; no --env-file needed
+```
+
+- Put double quotes around a reference that contains a space: `API_KEY="pass://Local secrets/myapp/api-key"`. direnv refuses the line without them. `pgate env import` always writes them.
+- `pgate run` asks for every reference in its environment, so inside the directory each run gets all secrets of the project.
+- With `--env-file`, a value in the file wins over the one direnv exported.
+- Do not resolve secrets in `.envrc` (`export API_KEY=$(pgate get …)`). Every program started from that shell would inherit the value, AI agents and install scripts included, until you leave the directory.
+
 ### Shell completion
 
 `pgate completions <shell>` prints a completion script for `bash`, `zsh`, `fish`, `elvish` or `powershell`. It completes commands, flags and file paths. It never completes vault or item names, because listing them needs Touch ID.
